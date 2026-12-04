@@ -133,7 +133,7 @@ class Config(object):
     # --- provider identity ---
     identifier = _str('TVDB_IDENTIFIER', 'tv.plex.agents.custom.tvdb')
     title = _str('TVDB_TITLE', 'TheTVDB')
-    version = _str('TVDB_VERSION', '1.2.1')
+    version = _str('TVDB_VERSION', '1.3.0')
 
     # --- ordering ---
     # Each show lists its orders to Plex and Plex picks one per show, so
@@ -166,6 +166,14 @@ class Config(object):
     # --- metadata shaping ---
     include_cast = _bool('TVDB_INCLUDE_CAST', True)
     include_crew = _bool('TVDB_INCLUDE_CREW', True)
+    # Guest stars, director and writer on episodes in season lists. Costs
+    # one extra TheTVDB call per episode (cached a day), so it's off; a
+    # single-episode refresh gets them either way.
+    episode_people = _bool('TVDB_EPISODE_PEOPLE', False)
+    # Theme music from Plex's own theme library, which is keyed by the
+    # TheTVDB id. Each show is checked at most once a week.
+    theme_music = _bool('TVDB_THEME_MUSIC', True)
+    theme_base = _str('TVDB_THEME_BASE', 'https://tvthemes.plexapp.com')
     max_cast = _int('TVDB_MAX_CAST', 40)
     cast_image_type = _str('TVDB_CAST_IMAGE_TYPE', 'character')
     collections_from_networks = _bool('TVDB_COLLECTIONS_FROM_NETWORKS', False)

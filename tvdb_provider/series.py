@@ -396,9 +396,11 @@ def series_to_show(series, identifier, extended=None, translations=None,
     genres = mapping.tags_from(record, 'genres')
     if genres:
         item['Genre'] = genres
-    roles = mapping.people_from(record)
-    if roles:
-        item['Role'] = roles
+    item.update(mapping.people_by_job(record))
+
+    theme = tvdb.theme_url(series_id)
+    if theme:
+        item['theme'] = theme
 
     images = mapping.images_for(record, title)
     if images:
@@ -510,6 +512,8 @@ def episode_to_item(ep, identifier, order, series=None, translations=None,
     if isinstance(absolute, int) and absolute > 0:
         item['absoluteIndex'] = absolute
 
+    item.update(mapping.people_by_job(ep))
+
     still = mapping._image_url(ep.get('image'))
     if still:
         item['thumb'] = still
@@ -550,6 +554,31 @@ def paging():
     # max(0, ...): Plex sends Size=0 to read totalSize cheaply, and
     # clamping that to 1 returns an item it did not ask for.
     return start, max(0, min(size, config.max_page_size))
+
+
+def with_people(rows):
+    """rows with each episode's people, when TVDB_EPISODE_PEOPLE is on.
+
+    Episode lists carry no people; each episode's extended record does.
+    Plex refreshes a show from these lists without fetching each episode,
+    so this is the only way guest stars, directors and writers reach it on
+    a show refresh. One call per episode in the page, cached for a day. A
+    failed call leaves that episode without people, never fails the list.
+    Returns copies; the cached rows are shared.
+    """
+    if not config.episode_people:
+        return rows
+    out = []
+    for row in rows:
+        if isinstance(row, dict) and row.get('id') is not None \
+                and 'characters' not in row:
+            ext = tvdb.episode_extended(row['id'],
+                                        ttl=config.episode_cache_ttl)
+            if isinstance(ext, dict) and \
+                    isinstance(ext.get('characters'), list):
+                row = dict(row, characters=ext['characters'])
+        out.append(row)
+    return out
 
 
 def children_block(items):
@@ -954,7 +983,7 @@ def make_tv_provider(name, identifier, title):
             item['Children'] = children_block(
                 [episode_to_item(e, identifier, wanted, base, translations,
                                  korder)
-                 for e in in_season])
+                 for e in with_people(in_season)])
         return box([item])
 
     def match_episode(hints):
@@ -1053,7 +1082,7 @@ def make_tv_provider(name, identifier, title):
                 item['Children'] = children_block(
                     [episode_to_item(e, identifier, wanted, base,
                                      key_order=korder)
-                     for e in in_season])
+                     for e in with_people(in_season)])
             return box([item])
 
         if kind == 'episode':
@@ -1133,7 +1162,7 @@ def make_tv_provider(name, identifier, title):
                          if episode_numbers(e, wanted)[0] == season_no]
             page = [episode_to_item(e, identifier, wanted, base,
                                     key_order=korder)
-                    for e in in_season[start:start + size]]
+                    for e in with_people(in_season[start:start + size])]
             return box(page, offset=start, total=len(in_season))
 
         if kind is None:
@@ -1166,7 +1195,7 @@ def make_tv_provider(name, identifier, title):
             return not_found()
         page = [episode_to_item(e, identifier, wanted, base,
                                 key_order=korder)
-                for e in episodes[start:start + size]]
+                for e in with_people(episodes[start:start + size])]
         return box(page, offset=start, total=len(episodes))
 
     @bp.route('/library/metadata/<rating_key>/extras', methods=['GET'])

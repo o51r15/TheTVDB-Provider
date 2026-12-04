@@ -189,6 +189,10 @@ def guid_tvdb_id(hints, identifier):
     return None
 
 
+# Two or more single letters each followed by a dot: S.H.I.E.L.D., M.O.D.O.K.
+ACRONYM_RE = re.compile(r'(?<![A-Za-z0-9])(?:[A-Za-z]\.){2,}')
+
+
 def clean_title(text):
     """A searchable show title out of a title or filename hint."""
     text = text_of(text)
@@ -201,7 +205,16 @@ def clean_title(text):
     text = IMDB_HINT_RE.sub(' ', text)
     text = TMDB_HINT_RE.sub(' ', text)
     text = re.sub(r'\((19\d{2}|20\d{2})\)', ' ', text)
-    text = re.sub(r'[._]+', ' ', text)
+    text = text.replace('_', ' ')
+    if ' ' not in text.strip():
+        # A dot-separated name (Mr.Robot.S01E01): dots are word breaks,
+        # except inside a letter-dot acronym like S.H.I.E.L.D., which
+        # TheTVDB only finds with its dots. A title that already has
+        # spaces keeps every dot: "Mr. Robot", "Agents of S.H.I.E.L.D."
+        # searched as "S H I E L D" found nothing.
+        text = ACRONYM_RE.sub(lambda m: m.group(0).replace('.', '\x00'),
+                              text)
+        text = re.sub(r'\.+', ' ', text).replace('\x00', '.')
     # Season/episode markers, so a filename hint does not search for S03E07
     text = re.sub(r'\bS\d{1,2}\s*E\d{1,3}\b', ' ', text, flags=re.I)
     text = re.sub(r'\bseason\s*\d{1,2}\b', ' ', text, flags=re.I)
@@ -252,18 +265,28 @@ def _image_url(value):
 #  14 movie Poster      15 movie Background  16 movie Banner
 #  20/21 Cinemagraph    22/24 ClearArt       23/25 ClearLogo
 ART_TYPE_MAP = {
-    1: 'banner', 6: 'banner', 16: 'banner',
     2: 'coverPoster', 7: 'coverPoster', 14: 'coverPoster', 27: 'coverPoster',
     3: 'background', 8: 'background', 15: 'background',
     11: 'snapshot', 12: 'snapshot',
+    # Plex's Logo and Square Art. The provider spec lists clearLogo and
+    # backgroundSquare and recommends both for shows; TheTVDB's series
+    # ClearLogo and its square series Icon are the matching art.
+    23: 'clearLogo', 5: 'backgroundSquare',
 }
-# Icons, cinemagraphs, clear art/logo and actor photos have no slot in a
+# Cinemagraphs, clear art, season icons and actor photos have no slot in a
 # Plex Image array, so they are dropped rather than mislabelled as a
 # poster - which is what a permissive default did.
-ART_TYPE_SKIP = {5, 10, 13, 18, 19, 20, 21, 22, 23, 24, 25, 26}
+# Banners too: 'banner' isn't an image type Plex accepts from a provider,
+# and Plex was seen to drop every one it was sent.
+ART_TYPE_SKIP = {1, 6, 10, 13, 16, 18, 19, 20, 21, 22, 24, 25, 26}
 
 # Poster first: Plex takes the first entry of a type as the primary.
-TYPE_ORDER = {'coverPoster': 0, 'background': 1, 'snapshot': 2, 'banner': 3}
+TYPE_ORDER = {'coverPoster': 0, 'background': 1, 'snapshot': 2,
+              'clearLogo': 3, 'backgroundSquare': 4}
+
+# Art that is text: a logo in the wrong language is worse than none, so
+# the "keep the best anyway" rule for posters doesn't apply to it.
+TEXT_ONLY_TYPES = {'clearLogo'}
 
 
 def _lang_rank(lang, prefer):
@@ -328,7 +351,7 @@ def images_for(record, title=''):
     if config.artwork_language_filter:
         kept = [c for c in cand if c['_lang'] < wrong]
         # Keep a last-resort entry for any type the filter emptied.
-        for kind in {c['type'] for c in cand}:
+        for kind in {c['type'] for c in cand} - TEXT_ONLY_TYPES:
             if not any(c['type'] == kind for c in kept):
                 rest = [c for c in cand if c['type'] == kind]
                 rest.sort(key=lambda c: (c['_lang'], -c['_score']))
@@ -394,37 +417,75 @@ def merged_translation(fetch, ident, languages):
     return merged or None
 
 
-def people_from(record):
-    """Plex Role entries from an extended record's characters array."""
-    if not config.include_cast:
-        return []
-    chars = record.get('characters')
+# TheTVDB people types -> Plex people arrays. Anything not listed (Crew,
+# Host, Musical Guest, ...) has no Plex heading and is left out.
+JOB_ARRAYS = {
+    'Actor': 'Role', 'Guest Star': 'Role',
+    'Director': 'Director',
+    'Writer': 'Writer', 'Creator': 'Writer',
+    'Producer': 'Producer', 'Executive Producer': 'Producer',
+    'Showrunner': 'Producer',
+}
+
+
+def people_by_job(record):
+    """Plex Role, Director, Writer and Producer arrays from a record's
+    characters (a show's or an episode's extended record).
+
+    Before 1.3.0 every person went into Role, so a show's director or
+    creator appeared in the cast list as an actor (Clamp, the manga group,
+    as cast of Magic Knight Rayearth). Actors and guest stars are the cast,
+    with their character name and photo; crew go under their own heading.
+    TVDB_MAX_CAST caps the cast only, TVDB_INCLUDE_CAST and
+    TVDB_INCLUDE_CREW switch each side off.
+    """
+    out = {}
+    chars = record.get('characters') if hasattr(record, 'get') else None
     if not isinstance(chars, list):
-        return []
-    roles = []
-    for order, char in enumerate(chars, 1):
+        return out
+    use_person_photo = config.cast_image_type.strip().lower() == 'person'
+    seen = set()
+    for char in chars:
         if not isinstance(char, dict):
             continue
         name = text_of(char.get('personName')).strip()
         if not name:
             continue
-        people_type = char.get('peopleType')
-        if people_type and people_type != 'Actor' and not config.include_crew:
+        people_type = char.get('peopleType') or 'Actor'
+        array = JOB_ARRAYS.get(people_type)
+        if array is None:
             continue
-        entry = {'tag': name, 'order': order}
-        role = text_of(char.get('name')).strip()
-        if role:
-            entry['role'] = role
-        if config.cast_image_type.strip().lower() == 'person':
-            thumb = _image_url(char.get('personImgURL') or char.get('image'))
+        if array == 'Role' and not config.include_cast:
+            continue
+        if array != 'Role' and not config.include_crew:
+            continue
+        if (array, name) in seen:
+            continue
+        entries = out.setdefault(array, [])
+        if array == 'Role' and len(entries) >= config.max_cast:
+            continue
+        seen.add((array, name))
+        entry = {'tag': name, 'order': len(entries) + 1}
+        if array == 'Role':
+            role = text_of(char.get('name')).strip()
+            if role:
+                entry['role'] = role
+            if use_person_photo:
+                thumb = _image_url(char.get('personImgURL') or
+                                   char.get('image'))
+            else:
+                thumb = _image_url(char.get('image'))
         else:
-            thumb = _image_url(char.get('image'))
+            thumb = _image_url(char.get('personImgURL'))
         if thumb:
             entry['thumb'] = thumb
-        roles.append(entry)
-        if len(roles) >= config.max_cast:
-            break
-    return roles
+        entries.append(entry)
+    return out
+
+
+def people_from(record):
+    """The cast (Plex Role array) from an extended record."""
+    return people_by_job(record).get('Role', [])
 
 
 def tags_from(record, key, limit=None):

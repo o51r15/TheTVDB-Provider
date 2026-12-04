@@ -6,6 +6,7 @@ this provider or in the ThePornDB one it is modelled on. Run directly:
     python3 tests/test_provider.py
 """
 import importlib
+import io
 import os
 import sys
 import unittest
@@ -236,6 +237,26 @@ class HintTest(unittest.TestCase):
         for raw, want in cases.items():
             self.assertEqual(mapping.clean_title(raw), want, raw)
 
+    def test_clean_title_keeps_dotted_names(self):
+        # A title with spaces keeps its dots: TheTVDB finds nothing for
+        # "Agents of S H I E L D". A dot-separated filename still gets its
+        # dots turned into spaces, except inside a letter-dot acronym.
+        cases = {
+            'Mr. Robot': 'Mr. Robot',
+            "Marvel's Agents of S.H.I.E.L.D.":
+                "Marvel's Agents of S.H.I.E.L.D.",
+            'Mr. Robot (2015)': 'Mr. Robot',
+            'TV/Mr. Robot (2015)/Season 1/Mr. Robot - S01E01.mkv':
+                'Mr. Robot',
+            'Mr.Robot.S01E01.720p.mkv': 'Mr Robot 720p',
+            'Agents.of.S.H.I.E.L.D.S01E01.mkv': 'Agents of S.H.I.E.L.D.',
+            'The.Office.US.S01E01.mkv': 'The Office US',
+            'Some_Show_S01E01.mkv': 'Some Show',
+            'S.W.A.T.': 'S.W.A.T.',
+        }
+        for raw, want in cases.items():
+            self.assertEqual(mapping.clean_title(raw), want, raw)
+
     def test_hint_year(self):
         self.assertEqual(mapping.hint_year({'year': '2002'}), '2002')
         self.assertEqual(mapping.hint_year({'title': 'Firefly (2002)'}),
@@ -300,6 +321,108 @@ class ImageTest(unittest.TestCase):
         chars = [{'name': 'Role only'}, {'personName': 'Real Person'}]
         roles = mapping.people_from({'characters': chars})
         self.assertEqual([r['tag'] for r in roles], ['Real Person'])
+
+    def test_clear_logo_and_square_art(self):
+        # TheTVDB ClearLogo (23) and series Icon (5) fill Plex's Logo and
+        # Square Art; ClearArt (22) and season icons (10) have no slot.
+        record = {'artworks': [
+            {'type': 2, 'image': 'http://x/poster.jpg', 'language': 'eng'},
+            {'type': 23, 'image': 'http://x/logo.png', 'language': 'eng'},
+            {'type': 5, 'image': 'http://x/icon.jpg', 'language': None},
+            {'type': 22, 'image': 'http://x/clearart.png'},
+            {'type': 10, 'image': 'http://x/season-icon.jpg'},
+            {'type': 1, 'image': 'http://x/banner.jpg', 'language': 'eng'},
+        ]}
+        types = [(i['type'], i['url']) for i in
+                 mapping.images_for(record, 'T')]
+        self.assertIn(('clearLogo', 'http://x/logo.png'), types)
+        self.assertIn(('backgroundSquare', 'http://x/icon.jpg'), types)
+        urls = [u for _, u in types]
+        self.assertNotIn('http://x/clearart.png', urls)
+        self.assertNotIn('http://x/season-icon.jpg', urls)
+        # Plex drops banners from providers, so they aren't sent.
+        self.assertNotIn('http://x/banner.jpg', urls)
+
+    def test_logo_in_another_language_is_left_out(self):
+        # A poster in the wrong language beats no poster; a logo in the
+        # wrong language is just wrong text, so it isn't sent at all.
+        record = {'artworks': [
+            {'type': 2, 'image': 'http://x/jp-poster.jpg', 'language': 'jpn'},
+            {'type': 23, 'image': 'http://x/jp-logo.png', 'language': 'jpn'},
+        ]}
+        types = {i['type'] for i in mapping.images_for(record, 'T')}
+        self.assertIn('coverPoster', types)
+        self.assertNotIn('clearLogo', types)
+        record['artworks'].append(
+            {'type': 23, 'image': 'http://x/en-logo.png', 'language': 'eng'})
+        logos = [i['url'] for i in mapping.images_for(record, 'T')
+                 if i['type'] == 'clearLogo']
+        self.assertEqual(logos, ['http://x/en-logo.png'])
+
+    RAYEARTH_PEOPLE = {'characters': [
+        {'peopleType': 'Actor', 'personName': 'Hikaru VA', 'name': 'Hikaru',
+         'image': 'http://x/hikaru.jpg', 'personImgURL': 'http://x/va.jpg'},
+        {'peopleType': 'Director', 'personName': 'Yui Umemoto', 'name': None},
+        {'peopleType': 'Creator', 'personName': 'Clamp', 'name': None},
+        {'peopleType': 'Executive Producer', 'personName': 'EP Person'},
+        {'peopleType': 'Crew', 'personName': 'Someone Else'},
+        {'peopleType': 'Guest Star', 'personName': 'Guest', 'name': 'Visitor'},
+    ]}
+
+    def test_people_sorted_by_job(self):
+        # Before 1.3.0 the director and the creator (Clamp) were listed as
+        # cast of Magic Knight Rayearth.
+        people = mapping.people_by_job(self.RAYEARTH_PEOPLE)
+        self.assertEqual([(r['tag'], r.get('role')) for r in people['Role']],
+                         [('Hikaru VA', 'Hikaru'), ('Guest', 'Visitor')])
+        self.assertEqual([d['tag'] for d in people['Director']],
+                         ['Yui Umemoto'])
+        self.assertEqual([w['tag'] for w in people['Writer']], ['Clamp'])
+        self.assertEqual([p['tag'] for p in people['Producer']],
+                         ['EP Person'])
+        self.assertNotIn('Someone Else', str(people))
+        self.assertNotIn('role', people['Director'][0])
+
+    def test_crew_and_cast_switches(self):
+        os.environ['TVDB_INCLUDE_CREW'] = 'false'
+        try:
+            importlib.reload(config_mod)
+            importlib.reload(mapping)
+            people = mapping.people_by_job(self.RAYEARTH_PEOPLE)
+        finally:
+            os.environ.pop('TVDB_INCLUDE_CREW', None)
+            importlib.reload(config_mod)
+            importlib.reload(mapping)
+        self.assertEqual(sorted(people), ['Role'])
+        os.environ['TVDB_INCLUDE_CAST'] = 'false'
+        os.environ['TVDB_MAX_CAST'] = '1'
+        try:
+            importlib.reload(config_mod)
+            importlib.reload(mapping)
+            people = mapping.people_by_job(self.RAYEARTH_PEOPLE)
+        finally:
+            os.environ.pop('TVDB_INCLUDE_CAST', None)
+            os.environ.pop('TVDB_MAX_CAST', None)
+            importlib.reload(config_mod)
+            importlib.reload(mapping)
+        self.assertNotIn('Role', people)
+        self.assertEqual(len(people['Writer']), 1)
+
+    def test_cast_cap_leaves_crew_alone(self):
+        chars = [{'peopleType': 'Actor', 'personName': 'A%d' % n}
+                 for n in range(5)]
+        chars.append({'peopleType': 'Director', 'personName': 'D'})
+        os.environ['TVDB_MAX_CAST'] = '2'
+        try:
+            importlib.reload(config_mod)
+            importlib.reload(mapping)
+            people = mapping.people_by_job({'characters': chars})
+        finally:
+            os.environ.pop('TVDB_MAX_CAST', None)
+            importlib.reload(config_mod)
+            importlib.reload(mapping)
+        self.assertEqual(len(people['Role']), 2)
+        self.assertEqual([d['tag'] for d in people['Director']], ['D'])
 
     def test_tags_from_dedupes(self):
         record = {'genres': [{'name': 'Drama'}, {'name': 'Drama'},
@@ -447,6 +570,141 @@ class ImageTest(unittest.TestCase):
         for n in range(5):
             self.assertEqual(roles[n]['role'], 'R%d' % n)
             self.assertEqual(roles[n]['thumb'], "http://x/characterImage.jpg")
+
+class ThemeTest(unittest.TestCase):
+    """Theme songs come from Plex's theme library, keyed by TheTVDB id."""
+
+    class FakeSession(object):
+        def __init__(self, status=200, error=False):
+            self.status, self.error, self.calls = status, error, []
+
+        def head(self, url, **kwargs):
+            self.calls.append(url)
+            if self.error:
+                raise tvdb.requests.ConnectionError('down')
+            return type('R', (), {'status_code': self.status})()
+
+    def lookup(self, status=200, error=False, sid=78874, times=2):
+        sess = self.FakeSession(status, error)
+        saved = tvdb._session
+        tvdb._session = lambda: sess
+        tvdb.cache_clear()
+        try:
+            results = [tvdb.theme_url(sid) for _ in range(times)]
+        finally:
+            tvdb._session = saved
+            tvdb.cache_clear()
+        return results, sess.calls
+
+    def test_found_once_then_remembered(self):
+        results, calls = self.lookup(200)
+        self.assertEqual(results,
+                         ['https://tvthemes.plexapp.com/78874.mp3'] * 2)
+        self.assertEqual(len(calls), 1)
+
+    def test_missing_is_remembered(self):
+        results, calls = self.lookup(404)
+        self.assertEqual(results, [None, None])
+        self.assertEqual(len(calls), 1)
+
+    def test_network_error_is_tried_again(self):
+        results, calls = self.lookup(error=True)
+        self.assertEqual(results, [None, None])
+        self.assertEqual(len(calls), 2)
+
+    def test_setting_off_makes_no_call(self):
+        tvdb.config.theme_music = False
+        try:
+            results, calls = self.lookup(200)
+        finally:
+            del tvdb.config.theme_music
+        self.assertEqual(results, [None, None])
+        self.assertEqual(calls, [])
+
+
+class RematchToolTest(unittest.TestCase):
+    """tools/rematch_unmatched.py, against a fake Plex."""
+
+    AGENT = 'tv.plex.agents.custom.tvdb'
+
+    class FakePlex(object):
+        def __init__(self, data):
+            self.data, self.puts = data, []
+
+        def get(self, path, params=None):
+            return self.data.get(path.split('?')[0], {})
+
+        def all_items(self, path, key='Metadata'):
+            return self.get(path).get(key) or []
+
+        def put(self, path, params=None):
+            self.puts.append((path, params))
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            '..', 'tools', 'rematch_unmatched.py')
+        spec = importlib.util.spec_from_file_location('rematch', path)
+        cls.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.tool)
+
+    def plex(self):
+        own = self.AGENT + '://'
+        return self.FakePlex({
+            '/library/sections': {'Directory': [
+                {'key': '1', 'title': 'TV', 'type': 'show',
+                 'agent': self.AGENT},
+                {'key': '2', 'title': 'Other', 'type': 'show',
+                 'agent': 'tv.plex.agents.series'},
+                {'key': '3', 'title': 'Films', 'type': 'movie',
+                 'agent': self.AGENT}]},
+            '/library/sections/1/all': {'Metadata': [
+                {'ratingKey': '10', 'title': 'Fine', 'guid': own + 'show/show-1'},
+                {'ratingKey': '20', 'title': 'Wizards of Baking',
+                 'guid': own + 'show/show-450159'},
+                {'ratingKey': '30', 'title': 'Unmatched show',
+                 'guid': 'local://30'}]},
+            '/library/metadata/10/children': {'Metadata': [
+                {'type': 'season', 'guid': own + 'season/season-1-1'}]},
+            '/library/metadata/10/allLeaves': {'Metadata': [
+                {'guid': own + 'episode/ep-1'}]},
+            '/library/metadata/20/children': {'Metadata': [
+                {'type': 'season', 'guid': own + 'season/season-450159-1'},
+                {'type': 'season', 'guid': 'plex://show/66472d53'},
+                {'type': 'season', 'guid': 'local://137851'}]},
+            '/library/metadata/20/allLeaves': {'Metadata': [
+                {'guid': own + 'episode/ep-12021577'},
+                {'guid': 'local://196276'}, {'guid': None}]},
+            '/library/sections/2/all': {'Metadata': [
+                {'ratingKey': '40', 'guid': 'plex://show/x'}]},
+        })
+
+    def test_finds_only_matched_shows_with_unmatched_children(self):
+        plex = self.plex()
+        affected = self.tool.find_affected(plex, self.AGENT,
+                                           out=io.StringIO())
+        self.assertEqual([(lib, show['title'], s, e)
+                          for lib, show, s, e in affected],
+                         [('TV', 'Wizards of Baking', 2, 2)])
+        self.assertEqual(plex.puts, [])
+
+    def test_rematch_uses_the_shows_own_guid(self):
+        plex = self.plex()
+        show = {'ratingKey': '20', 'title': 'Wizards of Baking',
+                'guid': self.AGENT + '://show/show-450159'}
+        self.tool.rematch(plex, show)
+        self.assertEqual(plex.puts, [(
+            '/library/metadata/20/match',
+            {'guid': self.AGENT + '://show/show-450159',
+             'name': 'Wizards of Baking'})])
+
+    def test_library_filter(self):
+        affected = self.tool.find_affected(self.plex(), self.AGENT,
+                                           names=['Nope'],
+                                           out=io.StringIO())
+        self.assertEqual(affected, [])
+
 
 class CacheTest(unittest.TestCase):
     def setUp(self):
@@ -614,6 +872,7 @@ class EpisodeOrderTest(unittest.TestCase):
             'episode': lambda eid: aired.get(int(eid)),
             'episode_extended': lambda eid: aired.get(int(eid)),
             'episode_translation': lambda eid, lang: None,
+            'theme_url': lambda sid: None,
         }
         for fn, stub in stubs.items():
             cls.saved[fn] = getattr(tvdb, fn)
@@ -712,6 +971,64 @@ class EpisodeOrderTest(unittest.TestCase):
         show = self.get('/library/metadata/show-78874?includeChildren=1'
                         '&episodeOrder=tvdbAbsolute')[0]
         self.assertEqual(show['Children']['size'], 0)
+
+    EP_PEOPLE = [
+        {'peopleType': 'Writer', 'personName': 'Joss Whedon'},
+        {'peopleType': 'Director', 'personName': 'Joss Whedon'},
+        {'peopleType': 'Guest Star', 'personName': 'Guest A', 'name': 'Niska'},
+    ]
+
+    def with_extended(self, people_on, fail=False):
+        """Run a season children GET with episode_extended stubbed.
+        Returns (episodes, ids fetched)."""
+        fetched = []
+        saved = tvdb.episode_extended
+
+        def extended(eid, ttl=None):
+            fetched.append(int(eid))
+            if fail:
+                return None
+            return {'id': int(eid), 'characters': self.EP_PEOPLE}
+        tvdb.episode_extended = extended
+        tvdb.config.episode_people = people_on
+        try:
+            eps = self.get('/library/metadata/season-78874-official-1'
+                           '/children')
+        finally:
+            tvdb.episode_extended = saved
+            del tvdb.config.episode_people
+        return eps, fetched
+
+    def test_season_list_has_no_people_by_default(self):
+        eps, fetched = self.with_extended(False)
+        self.assertEqual(fetched, [])
+        self.assertNotIn('Director', eps[0])
+
+    def test_season_list_people_when_turned_on(self):
+        eps, fetched = self.with_extended(True)
+        self.assertEqual(sorted(fetched), [10, 20])
+        self.assertEqual([d['tag'] for d in eps[0]['Director']],
+                         ['Joss Whedon'])
+        self.assertEqual(eps[0]['Role'][0]['role'], 'Niska')
+
+    def test_failed_people_lookup_keeps_the_list(self):
+        eps, fetched = self.with_extended(True, fail=True)
+        self.assertEqual(len(eps), 2)
+        self.assertNotIn('Director', eps[0])
+
+    def test_single_episode_has_its_people(self):
+        # The single-episode route already reads the extended record, so
+        # its people cost nothing extra and don't need the setting.
+        saved = tvdb.episode_extended
+        aired = {e['id']: e for e in self.EPISODES['official']}
+        tvdb.episode_extended = lambda eid, ttl=None: dict(
+            aired[int(eid)], characters=self.EP_PEOPLE)
+        try:
+            ep = self.get('/library/metadata/ep-10-official')[0]
+        finally:
+            tvdb.episode_extended = saved
+        self.assertEqual([w['tag'] for w in ep['Writer']], ['Joss Whedon'])
+        self.assertEqual([r['tag'] for r in ep['Role']], ['Guest A'])
 
     def test_season_match_honours_order_in_hints(self):
         response = self.client.post('/tvdb/library/metadata/matches', json={

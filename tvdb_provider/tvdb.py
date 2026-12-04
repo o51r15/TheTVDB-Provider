@@ -355,8 +355,47 @@ def episode(episode_id):
     return data if isinstance(data, dict) else None
 
 
-def episode_extended(episode_id):
-    data = get_json('episodes/%s/extended' % episode_id)
+def theme_url(series_id):
+    """Plex's theme song for a show, or None.
+
+    Plex's theme library is keyed by the TheTVDB id, and Plex's provider
+    docs use exactly this URL for a show's `theme`. Not every show has
+    one, so the URL is checked first and the answer - either way - is
+    remembered for a week. A timeout or server error isn't remembered:
+    no theme this time, another try on the next refresh.
+    """
+    if not config.theme_music or not series_id:
+        return None
+    url = '%s/%s.mp3' % (config.theme_base.rstrip('/'), series_id)
+    key = ('theme', url)
+    cached = _cache.get(key, config.static_cache_ttl)
+    if cached is not MISSING and cached is not NEGATIVE:
+        return cached or None
+    try:
+        resp = _session().head(url, timeout=min(config.timeout, 10),
+                               allow_redirects=True)
+        if resp.status_code == 405:
+            resp = _session().get(url, timeout=min(config.timeout, 10),
+                                  headers={'Range': 'bytes=0-0'},
+                                  stream=True)
+            resp.close()
+    except requests.RequestException as exc:
+        log.debug('theme check for %s failed: %s', series_id, exc)
+        return None
+    if resp.status_code in (200, 206):
+        _cache.put(key, url)
+        log.debug('theme for %s: found', series_id)
+        return url
+    if resp.status_code == 404:
+        _cache.put(key, '')
+        log.debug('theme for %s: none', series_id)
+        return None
+    log.debug('theme check for %s: HTTP %s', series_id, resp.status_code)
+    return None
+
+
+def episode_extended(episode_id, ttl=None):
+    data = get_json('episodes/%s/extended' % episode_id, ttl=ttl)
     return data if isinstance(data, dict) else None
 
 
