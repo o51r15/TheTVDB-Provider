@@ -444,7 +444,7 @@ def people_by_job(record):
     if not isinstance(chars, list):
         return out
     use_person_photo = config.cast_image_type.strip().lower() == 'person'
-    seen = set()
+    seen = {}
     for char in chars:
         if not isinstance(char, dict):
             continue
@@ -459,15 +459,21 @@ def people_by_job(record):
             continue
         if array != 'Role' and not config.include_crew:
             continue
+        role = text_of(char.get('name')).strip() if array == 'Role' else ''
         if (array, name) in seen:
+            # One person, one entry. An actor credited for two characters
+            # keeps both, as "A / B", rather than losing the second.
+            entry = seen[(array, name)]
+            if role and role not in entry.get('role', '').split(' / '):
+                entry['role'] = (entry['role'] + ' / ' + role
+                                 if entry.get('role') else role)
             continue
         entries = out.setdefault(array, [])
         if array == 'Role' and len(entries) >= config.max_cast:
             continue
-        seen.add((array, name))
         entry = {'tag': name, 'order': len(entries) + 1}
+        seen[(array, name)] = entry
         if array == 'Role':
-            role = text_of(char.get('name')).strip()
             if role:
                 entry['role'] = role
             if use_person_photo:

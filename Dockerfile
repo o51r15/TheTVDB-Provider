@@ -10,6 +10,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY tvdb_provider/ ./tvdb_provider/
 COPY wsgi.py .
+# The repair script, for `docker exec`. Standard library only.
+COPY tools/ ./tools/
 
 RUN useradd --create-home --uid 1000 tvdb
 USER tvdb

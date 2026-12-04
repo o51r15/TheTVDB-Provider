@@ -25,7 +25,7 @@ TheTVDB's API isn't going away. Plex's licence to it is. With your own key the d
 
 ## What it does
 
-Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider looks the show up on TheTVDB v4 and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast, genres, posters, backgrounds and episode stills.
+Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider looks the show up on TheTVDB v4 and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast and crew, genres, posters, backgrounds, logos, episode stills and theme music.
 
 Each show also tells Plex which TheTVDB episode orders it has. Plex lists them under the show's **Edit → Advanced → Episode ordering**, the same place the built-in agent put them, and you pick one per show.
 
@@ -48,12 +48,15 @@ The menu for each show only lists the orders that have episodes. TheTVDB sometim
 - Posters ranked by the library's language first, then by TheTVDB's community score. Textless art is preferred over the wrong language
 - Season posters matched to the order you picked
 - Cast thumbnails from TheTVDB's character images, or the actors' own photos with `TVDB_CAST_IMAGE_TYPE=person`, the way Plex's built-in TheTVDB agent showed them
+- Directors, writers and producers under their own headings rather than in the cast. Episode guest stars, directors and writers too, with `TVDB_EPISODE_PEOPLE=true`
+- Theme music from Plex's own theme library, and the show's logo and square art from TheTVDB
 - Anything TheTVDB hasn't translated falls back to English before the original language, so an untranslated anime in a German library comes through in English rather than romaji. A library set to the show's own language gets the original
 - Switching a library over from Plex's built-in TheTVDB agent keeps every show on the same series. Plex passes along the old agent's id and the provider matches on it instead of searching by title. IMDb and TMDB ids from other agents work the same way
 - `{tvdb-121361}` in a folder name pins a show that keeps matching wrong. `{imdb-tt…}` and `{tmdb-…}` work too, which helps with Sonarr folders that don't carry a TVDB id
 - Caching in tiers: an hour for most things, a day for episode lists, a week for reference data
 - When TheTVDB is down or your key fails, Plex gets a 503 rather than an empty answer. Plex trusts an empty answer and quietly switches the library back to its built-in agent
 - A self-test endpoint that walks through login, search, episodes and the mapped output, and tells you which step broke
+- A repair script for seasons that never matched, see [Recovering unmatched seasons](#recovering-unmatched-seasons)
 - Docker images on GHCR, non-root, with a healthcheck, and a single-file Windows exe on each release
 
 ## Quick start
@@ -86,7 +89,7 @@ To update: `docker compose pull && docker compose up -d`. If you're coming from 
 ```yaml
 services:
   tvdb-provider:
-    image: ghcr.io/o51r15/tvdb-provider:latest   # or pin a version, e.g. :1.2.1
+    image: ghcr.io/o51r15/tvdb-provider:latest   # or pin a version, e.g. :1.3.0
     container_name: tvdb-provider
     restart: unless-stopped
     ports:
@@ -144,6 +147,8 @@ Everything is an environment variable. The provider API has no settings page in 
 | `TVDB_FULL_ORDERS_ONLY` | `false` | `true` only lists an order (DVD, absolute and so on) if it has every released episode. With `false`, partial orders are listed too, and episodes they're missing lose their metadata when picked |
 | `TVDB_EPISODE_CACHE_TTL` | `86400` | Episode lists are the slowest call and rarely change |
 | `TVDB_CAST_IMAGE_TYPE` | `character` | Cast thumbnails: `character` shows TheTVDB's character image, `person` the actor's own photo (falling back to the character image). From 1.2.0 |
+| `TVDB_THEME_MUSIC` | `true` | Each show's theme song, from Plex's theme library at `tvthemes.plexapp.com`, when it has one. From 1.3.0 |
+| `TVDB_EPISODE_PEOPLE` | `false` | `true` adds each episode's guest stars, director and writers when Plex loads a season. That's one extra call per episode the first time: about 2 seconds for a 13-episode season, then cached. A single episode's refresh shows them either way. From 1.3.0 |
 | `TVDB_MATCH_BY_ID_HINT` | `true` | Use `{tvdb-…}`, `{imdb-…}` and `{tmdb-…}` from folder and file names, and ids passed on from a library's previous agent |
 
 The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider/wiki/Configuration)** wiki page.
@@ -152,9 +157,15 @@ The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider
 
 `docker compose pull && docker compose up -d` gets the newest release. Most releases need nothing else. These ones do:
 
+### 1.3.0
+
+Nothing to change. Run **Refresh Metadata** on a library to pick up theme music, logos, square art and crew. Directors and writers that used to appear in the cast move to their own headings. Show banners are no longer sent, since Plex never used them.
+
+If a library still has episodes stuck as "Episode 1", "Episode 2" from before 1.2.1, see [Recovering unmatched seasons](#recovering-unmatched-seasons).
+
 ### 1.2.1
 
-Fixes seasons that never matched, which left their episodes as "Episode 1", "Episode 2" and so on, typically in a library that used Plex's own agent before. After updating, run **Fix Match** on an affected show and pick the same series, once; new seasons match on their own from then on.
+Fixes seasons that never matched, which left their episodes as "Episode 1", "Episode 2" and so on, typically in a library that used Plex's own agent before. Shows already affected stay that way until they're matched again: see [Recovering unmatched seasons](#recovering-unmatched-seasons).
 
 ### 1.2.0
 
@@ -176,6 +187,28 @@ Age ratings change too. 1.0.x sent whichever rating TheTVDB listed first, which 
 
 The new provider has a new identifier, so Plex treats it as a different agent and shows need to match again. Try it on a small test library before moving a big one. To keep the 1.0.0 behaviour, pin the image to `ghcr.io/o51r15/tvdb-provider:1.0.0`.
 
+## Recovering unmatched seasons
+
+Before 1.2.1, a season could fail to match ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)), and Plex then keeps its episodes as "Episode 1", "Episode 2" with no metadata. Updating the provider doesn't repair them, because a refresh never re-matches. `tools/rematch_unmatched.py` finds every show on the provider's agent with unmatched seasons or episodes and matches it again to the series it already has, which brings its seasons and episodes back.
+
+1. Update to 1.3.0.
+2. **Restart Plex Media Server.** A season that failed this way can leave a stuck "Updating Metadata" task, and while it's stuck Plex won't answer a re-match.
+3. Run the script without `--apply` to see what it would change, then with `--apply` to change it.
+
+It needs your [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/), read from the `PLEX_TOKEN` variable so it stays out of your shell history. The script never prints it.
+
+With Docker, the script is in the image:
+
+```bash
+read -rs PLEX_TOKEN && export PLEX_TOKEN
+docker exec -e PLEX_TOKEN tvdb-provider python tools/rematch_unmatched.py --plex http://<plex-ip>:32400
+docker exec -e PLEX_TOKEN tvdb-provider python tools/rematch_unmatched.py --plex http://<plex-ip>:32400 --apply
+```
+
+Anywhere else, download [`tools/rematch_unmatched.py`](tools/rematch_unmatched.py) and run it with Python 3.9 or newer; it uses nothing outside the standard library. On Windows: `set PLEX_TOKEN=<token>`, then `python rematch_unmatched.py --plex http://<plex-ip>:32400`.
+
+`--library "TV Shows"` limits it to one library, and `--agent` is for a provider whose `TVDB_IDENTIFIER` you changed. A show with nothing matched at all is left out; that one needs **Fix Match**.
+
 ## Endpoints
 
 The provider lives at `/tvdb`: the `MediaProvider` manifest at the root, `POST /library/metadata/matches`, and `/library/metadata/<ratingKey>` with `/children`, `/grandchildren`, `/images` and `/extras`. There's also `/tvdb/selftest?q=<show>`, plus `/health` (cache counters, nothing secret) and `/orders` (TheTVDB's season types) at the top level.
@@ -194,9 +227,9 @@ Some of how Plex talks to providers isn't documented, and I found most of it by 
 |---|---|---|
 | `ghcr.io/o51r15/tvdb-provider:dev` | On every push to `main` | Yes, follows the latest commit |
 | `ghcr.io/o51r15/tvdb-provider:latest` | On tagged releases | Yes, follows the newest release |
-| `ghcr.io/o51r15/tvdb-provider:1.2.1` | For that release | No. Pin to this |
+| `ghcr.io/o51r15/tvdb-provider:1.3.0` | For that release | No. Pin to this |
 
-Image tags have no `v` in front, even though git tags do: `git tag v1.2.1` builds `:1.2.1`. `:dev` is where changes land first and can break.
+Image tags have no `v` in front, even though git tags do: `git tag v1.3.0` builds `:1.3.0`. `:dev` is where changes land first and can break.
 
 Every tag is built for `linux/amd64` and `linux/arm64` (from 1.1.1 on), so the same image name works on an x86 server, a Raspberry Pi 4 or 5, an Apple silicon Mac, or an ARM NAS. Docker picks the right one.
 

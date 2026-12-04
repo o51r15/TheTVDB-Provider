@@ -424,6 +424,19 @@ class ImageTest(unittest.TestCase):
         self.assertEqual(len(people['Role']), 2)
         self.assertEqual([d['tag'] for d in people['Director']], ['D'])
 
+    def test_actor_with_two_roles_is_kept_once(self):
+        chars = [{'peopleType': 'Actor', 'personName': 'Nolan North',
+                  'name': 'Deadpool'},
+                 {'peopleType': 'Actor', 'personName': 'Nolan North',
+                  'name': 'Superboy'},
+                 {'peopleType': 'Actor', 'personName': 'Nolan North',
+                  'name': 'Superboy'},
+                 {'peopleType': 'Actor', 'personName': 'Other'}]
+        roles = mapping.people_by_job({'characters': chars})['Role']
+        self.assertEqual([r['tag'] for r in roles], ['Nolan North', 'Other'])
+        self.assertEqual(roles[0]['role'], 'Deadpool / Superboy')
+        self.assertEqual(roles[1]['order'], 2)
+
     def test_tags_from_dedupes(self):
         record = {'genres': [{'name': 'Drama'}, {'name': 'Drama'},
                              {'name': 'Sci-Fi'}]}
@@ -648,6 +661,24 @@ class RematchToolTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('rematch', path)
         cls.tool = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.tool)
+
+    def test_paging_without_total_size(self):
+        tool = self.tool
+        pages = []
+
+        class Paged(tool.Plex):
+            def __init__(self):
+                pass
+
+            def get(self, path, params=None):
+                start = params['X-Plex-Container-Start']
+                pages.append(start)
+                n = max(0, min(tool.PAGE, 450 - start))
+                return {'Metadata': [{'i': start + k} for k in range(n)]}
+
+        items = Paged().all_items('/library/sections/1/all')
+        self.assertEqual(len(items), 450)
+        self.assertEqual(pages, [0, tool.PAGE, 2 * tool.PAGE])
 
     def plex(self):
         own = self.AGENT + '://'

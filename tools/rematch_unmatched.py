@@ -66,9 +66,11 @@ class Plex(object):
                                    'X-Plex-Container-Size': PAGE})
             items = page.get(key) or []
             out.extend(items)
-            total = page.get('totalSize', len(out))
             start += len(items)
-            if not items or start >= total:
+            total = page.get('totalSize')
+            # Without totalSize, a short page is the last one.
+            if not items or (start >= total if isinstance(total, int)
+                             else len(items) < PAGE):
                 return out
 
 
@@ -104,10 +106,11 @@ def show_libraries(plex, agent, names=None):
     return libs
 
 
-def check_show(plex, show, agent):
+def check_show(plex, show, agent, seasons=None):
     """-> (unmatched seasons, unmatched episodes) under a matched show."""
     key = show['ratingKey']
-    seasons = plex.all_items('/library/metadata/%s/children' % key)
+    if seasons is None:
+        seasons = plex.all_items('/library/metadata/%s/children' % key)
     episodes = plex.all_items('/library/metadata/%s/allLeaves' % key)
     bad_seasons = [s for s in seasons
                    if s.get('type') == 'season' and not ours(s.get('guid'), agent)]
@@ -140,7 +143,7 @@ def find_affected(plex, agent, names=None, out=sys.stdout):
                 if len(ids) != 1:
                     continue
                 target = '%s://show/show-%s' % (agent, ids.pop())
-            bad_seasons, bad_episodes = check_show(plex, show, agent)
+            bad_seasons, bad_episodes = check_show(plex, show, agent, seasons)
             if bad_seasons or bad_episodes or target != show.get('guid'):
                 show = dict(show, target=target)
                 affected.append((lib['title'], show, len(bad_seasons),
@@ -180,7 +183,8 @@ def main(argv=None):
                     help='your Plex server, e.g. http://192.168.1.10:32400')
     ap.add_argument('--token', default=os.environ.get('PLEX_TOKEN'),
                     help='Plex token (default: the PLEX_TOKEN variable)')
-    ap.add_argument('--agent', default=DEFAULT_AGENT,
+    ap.add_argument('--agent',
+                    default=os.environ.get('TVDB_IDENTIFIER') or DEFAULT_AGENT,
                     help='the provider identifier (default %(default)s)')
     ap.add_argument('--library', action='append',
                     help='only this library (repeatable)')
