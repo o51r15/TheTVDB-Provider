@@ -637,7 +637,7 @@ class RematchToolTest(unittest.TestCase):
         def all_items(self, path, key='Metadata'):
             return self.get(path).get(key) or []
 
-        def put(self, path, params=None):
+        def put(self, path, params=None, timeout=None):
             self.puts.append((path, params))
 
     @classmethod
@@ -664,7 +664,14 @@ class RematchToolTest(unittest.TestCase):
                 {'ratingKey': '20', 'title': 'Wizards of Baking',
                  'guid': own + 'show/show-450159'},
                 {'ratingKey': '30', 'title': 'Unmatched show',
-                 'guid': 'local://30'}]},
+                 'guid': 'local://30'},
+                {'ratingKey': '50', 'title': "Abby's",
+                 'guid': 'plex://show/5d9c08ff'}]},
+            '/library/metadata/50/children': {'Metadata': [
+                {'type': 'season',
+                 'guid': own + 'season/season-354020-official-1'}]},
+            '/library/metadata/50/allLeaves': {'Metadata': [
+                {'guid': 'local://422886'}, {'guid': 'local://422887'}]},
             '/library/metadata/10/children': {'Metadata': [
                 {'type': 'season', 'guid': own + 'season/season-1-1'}]},
             '/library/metadata/10/allLeaves': {'Metadata': [
@@ -684,10 +691,26 @@ class RematchToolTest(unittest.TestCase):
         plex = self.plex()
         affected = self.tool.find_affected(plex, self.AGENT,
                                            out=io.StringIO())
-        self.assertEqual([(lib, show['title'], s, e)
+        self.assertEqual([(lib, show['title'], s, e, show['target'])
                           for lib, show, s, e in affected],
-                         [('TV', 'Wizards of Baking', 2, 2)])
+                         [('TV', 'Wizards of Baking', 2, 2,
+                           self.AGENT + '://show/show-450159'),
+                          # Still on a plex:// id, but its season says
+                          # which series it is.
+                          ('TV', "Abby's", 0, 2,
+                           self.AGENT + '://show/show-354020')])
         self.assertEqual(plex.puts, [])
+
+    def test_series_from_guid(self):
+        own = self.AGENT + '://'
+        f = self.tool.series_from_guid
+        self.assertEqual(f(own + 'show/show-78874', self.AGENT), '78874')
+        self.assertEqual(f(own + 'season/season-78874-dvd-1', self.AGENT),
+                         '78874')
+        self.assertEqual(f(own + 'season/season-78874-1', self.AGENT),
+                         '78874')
+        self.assertIsNone(f(own + 'episode/ep-297990-official', self.AGENT))
+        self.assertIsNone(f('plex://show/5d9c', self.AGENT))
 
     def test_rematch_uses_the_shows_own_guid(self):
         plex = self.plex()
@@ -698,6 +721,14 @@ class RematchToolTest(unittest.TestCase):
             '/library/metadata/20/match',
             {'guid': self.AGENT + '://show/show-450159',
              'name': 'Wizards of Baking'})])
+
+    def test_stuck_update_is_noticed(self):
+        plex = self.FakePlex({'/activities': {'Activity': [
+            {'type': 'library.update.item.metadata',
+             'title': 'Updating Metadata', 'subtitle': "Abby's S01"}]}})
+        busy = self.tool.busy_titles(plex)
+        self.assertTrue(self.tool.stuck_on({'title': "Abby's"}, busy))
+        self.assertFalse(self.tool.stuck_on({'title': 'Firefly'}, busy))
 
     def test_library_filter(self):
         affected = self.tool.find_affected(self.plex(), self.AGENT,

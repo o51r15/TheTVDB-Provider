@@ -50,8 +50,13 @@ class Plex(object):
     def get(self, path, params=None):
         return self._request('GET', path, params).get('MediaContainer', {})
 
-    def put(self, path, params=None):
-        self._request('PUT', path, params)
+    def put(self, path, params=None, timeout=None):
+        saved = self.timeout
+        self.timeout = timeout or saved
+        try:
+            self._request('PUT', path, params)
+        finally:
+            self.timeout = saved
 
     def all_items(self, path, key='Metadata'):
         """Every item of a container, a page at a time."""
@@ -69,6 +74,23 @@ class Plex(object):
 
 def ours(guid, agent):
     return isinstance(guid, str) and guid.startswith(agent + '://')
+
+
+def series_from_guid(guid, agent):
+    """The TheTVDB series id in one of the provider's own guids, or None.
+
+    Show `…://show/show-354020`, season `…://season/season-354020-official-1`
+    or `season-354020-1`. Episode guids carry an episode id, not a series
+    id, so they aren't used.
+    """
+    if not ours(guid, agent):
+        return None
+    tail = guid.split('://', 1)[1]
+    for prefix in ('show/show-', 'season/season-'):
+        if tail.startswith(prefix):
+            first = tail[len(prefix):].split('-')[0]
+            return first if first.isdigit() else None
+    return None
 
 
 def show_libraries(plex, agent, names=None):
@@ -95,24 +117,61 @@ def check_show(plex, show, agent):
 
 def find_affected(plex, agent, names=None, out=sys.stdout):
     """-> [(library, show, n seasons, n episodes)] for shows on the agent
-    that are matched themselves but have unmatched seasons or episodes."""
+    with unmatched seasons or episodes.
+
+    Two shapes: a show that is matched but has unmatched seasons or
+    episodes (#16), and a show still holding another agent's id (plex://)
+    whose seasons did match - the series id is then read from a season.
+    Each show gets a 'target' guid: the one it will be re-matched to. A
+    show with nothing of ours at all is left out; that's a Fix Match.
+    """
     affected = []
     for lib in show_libraries(plex, agent, names):
         shows = plex.all_items('/library/sections/%s/all' % lib['key'])
         print('%s: checking %d shows' % (lib['title'], len(shows)), file=out)
         for show in shows:
-            if not ours(show.get('guid'), agent):
-                continue
-            seasons, episodes = check_show(plex, show, agent)
-            if seasons or episodes:
-                affected.append((lib['title'], show, len(seasons),
-                                 len(episodes)))
+            seasons = plex.all_items('/library/metadata/%s/children'
+                                     % show['ratingKey'])
+            if ours(show.get('guid'), agent):
+                target = show['guid']
+            else:
+                ids = {series_from_guid(s.get('guid'), agent) for s in seasons}
+                ids.discard(None)
+                if len(ids) != 1:
+                    continue
+                target = '%s://show/show-%s' % (agent, ids.pop())
+            bad_seasons, bad_episodes = check_show(plex, show, agent)
+            if bad_seasons or bad_episodes or target != show.get('guid'):
+                show = dict(show, target=target)
+                affected.append((lib['title'], show, len(bad_seasons),
+                                 len(bad_episodes)))
     return affected
 
 
-def rematch(plex, show):
+def rematch(plex, show, timeout=300):
     plex.put('/library/metadata/%s/match' % show['ratingKey'],
-             {'guid': show['guid'], 'name': show.get('title', '')})
+             {'guid': show.get('target') or show['guid'],
+              'name': show.get('title', '')}, timeout=timeout)
+
+
+def busy_titles(plex):
+    """Titles Plex is in the middle of updating, from its activity list.
+
+    Plex can get stuck updating a show whose episodes never matched (the
+    single-episode refresh that never finishes, #16). While it is stuck it
+    doesn't answer a re-match for that show; a Plex restart clears it.
+    """
+    try:
+        acts = plex.get('/activities').get('Activity') or []
+    except (urllib.error.URLError, OSError, ValueError):
+        return []
+    return [a.get('subtitle') or a.get('title') or '' for a in acts
+            if 'metadata' in (a.get('type') or '')]
+
+
+def stuck_on(show, busy):
+    title = (show.get('title') or '').lower()
+    return bool(title) and any(b.lower().startswith(title) for b in busy)
 
 
 def main(argv=None):
@@ -152,19 +211,33 @@ def main(argv=None):
         return 0
     print('\n%d show(s) with unmatched seasons or episodes:' % len(affected))
     for lib, show, n_seasons, n_eps in affected:
-        print('  [%s] %s: %d season(s), %d episode(s) unmatched'
-              % (lib, show.get('title'), n_seasons, n_eps))
+        note = '' if show['target'] == show.get('guid') else \
+            ' (show itself not matched; will match it to %s)' % \
+            show['target'].split('://', 1)[1]
+        print('  [%s] %s: %d season(s), %d episode(s) unmatched%s'
+              % (lib, show.get('title'), n_seasons, n_eps, note))
     if not args.apply:
         print('\nNothing changed. Run again with --apply to re-match them.')
         return 0
+
+    busy = busy_titles(plex)
+    stuck = [s for _, s, _, _ in affected if stuck_on(s, busy)]
+    if stuck:
+        print('\nPlex is still busy updating: %s. If that never finishes, '
+              'restart Plex Media Server first: a stuck update blocks the '
+              're-match.' % ', '.join(s.get('title') for s in stuck))
 
     print('\nRe-matching...')
     for _, show, _, _ in affected:
         try:
             rematch(plex, show)
             print('  %s: re-match requested' % show.get('title'))
-        except urllib.error.URLError as exc:
-            print('  %s: failed (%s)' % (show.get('title'), exc))
+        except (urllib.error.URLError, OSError) as exc:
+            # TimeoutError is an OSError. One slow show shouldn't stop the
+            # rest; the re-check below says whether it took.
+            print('  %s: no answer from Plex (%s). If Plex is stuck '
+                  'updating it, restart Plex and run this again.'
+                  % (show.get('title'), exc))
         time.sleep(args.pause)
 
     print('\nWaiting %d seconds for Plex to finish...' % args.wait)
@@ -172,7 +245,9 @@ def main(argv=None):
     left = 0
     for _, show, _, _ in affected:
         seasons, episodes = check_show(plex, show, args.agent)
-        if seasons or episodes:
+        now = plex.get('/library/metadata/%s' % show['ratingKey'])
+        now = (now.get('Metadata') or [{}])[0].get('guid')
+        if seasons or episodes or not ours(now, args.agent):
             left += 1
             print('  %s: still %d season(s), %d episode(s) unmatched'
                   % (show.get('title'), len(seasons), len(episodes)))
