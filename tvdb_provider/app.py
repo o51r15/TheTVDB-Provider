@@ -16,7 +16,7 @@ import logging
 from flask import Flask, jsonify
 
 from .config import api_key_problem, config
-from . import series, tvdb
+from . import fanart, series, tvdb
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +44,7 @@ def create_app():
                          'title': config.title, 'version': config.version},
             'orderFallback': config.order_fallback,
             'cache': tvdb.cache_stats(),
+            'fanart': fanart.stats(),
             'selftest': '%s/selftest?q=<show>' % PATH,
         })
 

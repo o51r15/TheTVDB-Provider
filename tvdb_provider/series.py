@@ -21,7 +21,7 @@ from datetime import date
 from flask import Blueprint, jsonify, request
 
 from .config import config, truthy
-from . import locale, mapping, tvdb
+from . import fanart, locale, mapping, tvdb
 
 log = logging.getLogger(__name__)
 
@@ -402,7 +402,8 @@ def series_to_show(series, identifier, extended=None, translations=None,
     if theme:
         item['theme'] = theme
 
-    images = mapping.images_for(record, title)
+    images = mapping.images_for(record, title) + \
+        fanart.show_images(series_id, title)
     if images:
         item['Image'] = images
         for img in images:
@@ -600,14 +601,21 @@ def wants_children():
 
 
 def season_posters(series_id, order):
-    """season number -> best poster URL, for the order being served.
+    """season number -> best poster URL, for the order being served."""
+    return {number: urls[0]
+            for number, urls in season_artwork(series_id, order).items()
+            if urls}
+
+
+def season_artwork(series_id, order):
+    """season number -> poster URLs, best first, for the order being served.
 
     Two details matter. The extended record's `seasons` array is **per
     season type**, so a DVD-ordered library must read the dvd rows or it
     numbers posters against the aired seasons. And season artwork (type 7)
-    carries a `seasonId`, so the best language-ranked poster can be picked
-    per season rather than falling back to the series image - which is
-    what was happening when wrong-language posters appeared.
+    carries a `seasonId`, so posters can be language-ranked per season
+    rather than falling back to the series image - which is what was
+    happening when wrong-language posters appeared.
     """
     extended = tvdb.series_extended(series_id)
     if not isinstance(extended, dict):
@@ -615,7 +623,7 @@ def season_posters(series_id, order):
 
     prefer = locale.request_languages()
 
-    best = {}
+    ranked = {}
     for art in (extended.get('artworks') or []):
         if not isinstance(art, dict) or art.get('type') != 7:
             continue
@@ -625,8 +633,7 @@ def season_posters(series_id, order):
             continue
         rank = (mapping._lang_rank(art.get('language'), prefer),
                 -(art.get('score') or 0))
-        if sid not in best or rank < best[sid][0]:
-            best[sid] = (rank, url)
+        ranked.setdefault(sid, []).append((rank, url))
 
     rows = [s for s in (extended.get('seasons') or []) if isinstance(s, dict)]
 
@@ -644,10 +651,16 @@ def season_posters(series_id, order):
         number = row.get('number')
         if number is None:
             continue
-        chosen = best.get(row.get('id'))
-        url = chosen[1] if chosen else mapping._image_url(row.get('image'))
-        if url:
-            out[int(number)] = url
+        urls = [url for _, url in sorted(ranked.get(row.get('id')) or [],
+                                         key=lambda pair: pair[0])]
+        own = mapping._image_url(row.get('image'))
+        if own and own not in urls:
+            urls.append(own)
+        if urls:
+            out.setdefault(int(number), [])
+            for url in urls:
+                if url not in out[int(number)]:
+                    out[int(number)].append(url)
     return out
 
 
@@ -1211,7 +1224,7 @@ def make_tv_provider(name, identifier, title):
         times in a row for one series in the first test library - so it
         answers a container even when there is no art to give.
         """
-        kind, ident, _, _ = parse_key(rating_key)
+        kind, ident, season_no, key_order = parse_key(rating_key)
         if kind is None:
             return jsonify({'error': 'unrecognised rating key'}), 404
 
@@ -1220,13 +1233,25 @@ def make_tv_provider(name, identifier, title):
             ep = tvdb.episode(ident)
             if ep:
                 art = mapping.images_for(ep, mapping.text_of(ep.get('name')))
-        elif kind in ('show', 'season'):
+        elif kind == 'season':
+            # That season's posters in the order its key names, then
+            # fanart.tv's. fanart.tv numbers seasons the way aired order
+            # does, so in another order its season art would belong to a
+            # different season and is left out.
+            korder = key_order or DEFAULT_ORDER
+            art = [{'type': 'coverPoster', 'url': url, 'alt': ''}
+                   for url in season_artwork(ident, korder).get(season_no,
+                                                                [])]
+            if korder == DEFAULT_ORDER:
+                art += fanart.season_images(ident, season_no)
+        elif kind == 'show':
             # The extended record carries the full artworks array; the base
             # record only has one poster.
             record = tvdb.series_extended(ident) or tvdb.series(ident)
             if record:
-                art = mapping.images_for(
-                    record, mapping.text_of(record.get('name')))
+                name = mapping.text_of(record.get('name'))
+                art = mapping.images_for(record, name) + \
+                    fanart.show_images(ident, name)
 
         return jsonify({'MediaContainer': {
             'identifier': identifier,

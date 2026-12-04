@@ -10,6 +10,7 @@ import io
 import os
 import sys
 import unittest
+from unittest import mock
 
 # Defaults left alone so the TTL-tier assertions mean something; the
 # cache tests use their own Cache instance rather than the module's.
@@ -1591,6 +1592,221 @@ class LocaleTest(unittest.TestCase):
         self.assertEqual(self.lang('/?X-Plex-Language=de'), 'deu')
         self.assertEqual(self.lang('/?X-Plex-Language=fr'), 'fra')
         self.assertEqual(self.lang(), 'eng')
+
+
+# ------------------------------------------------------------------ fanart.tv
+
+# fanart.tv's record for Firefly, trimmed.
+FANART = {
+    'tvposter': [{'url': 'fa-poster-de', 'lang': 'de', 'likes': '9'},
+                 {'url': 'fa-poster-en', 'lang': 'en', 'likes': '1'}],
+    'showbackground': [{'url': 'fa-bg-en', 'lang': 'en', 'likes': '5'},
+                       {'url': 'fa-bg-00', 'lang': '', 'likes': '0'}],
+    'hdtvlogo': [{'url': 'fa-logo', 'lang': 'en', 'likes': '3'}],
+    'clearlogo': [{'url': 'fa-logo-old', 'lang': 'en', 'likes': '1'}],
+    'tvsquare': [{'url': 'fa-square', 'lang': '00', 'likes': '0'}],
+    'seasonposter': [{'url': 'fa-s1', 'lang': 'en', 'season': '1'},
+                     {'url': 'fa-s2', 'lang': 'en', 'season': '2'}],
+    'tvbanner': [{'url': 'fa-banner', 'lang': 'en'}],
+}
+
+
+class FanartTest(unittest.TestCase):
+    """fanart.tv art added after TheTVDB's, with FANART_API_KEY set."""
+
+    SERIES = {
+        'id': 78874, 'name': 'Firefly', 'firstAired': '2002-09-20',
+        'image': 'tvdb-poster',
+        'artworks': [
+            {'type': 2, 'image': 'tvdb-poster-en', 'language': 'eng',
+             'score': 10},
+            {'type': 7, 'image': 'tvdb-s1-aired', 'language': 'eng',
+             'seasonId': 1, 'score': 5},
+            {'type': 7, 'image': 'tvdb-s1-aired-de', 'language': 'deu',
+             'seasonId': 1, 'score': 9},
+            {'type': 7, 'image': 'tvdb-s1-dvd', 'language': 'eng',
+             'seasonId': 2, 'score': 5},
+        ],
+        'seasons': [
+            {'id': 1, 'number': 1,
+             'type': {'id': 1, 'type': 'official', 'name': 'Aired Order'}},
+            {'id': 2, 'number': 1,
+             'type': {'id': 2, 'type': 'dvd', 'name': 'DVD Order'}},
+        ],
+    }
+    EPISODES = {
+        'official': [{'id': 10, 'seriesId': 78874, 'seasonNumber': 1,
+                      'number': 1, 'name': 'The Train Job'}],
+        'dvd': [{'id': 10, 'seriesId': 78874, 'seasonNumber': 1,
+                 'number': 2, 'name': 'The Train Job'}],
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.saved = {}
+        record = lambda sid: cls.SERIES if str(sid) == '78874' else None
+        stubs = {
+            'login': lambda: True,
+            'series': record,
+            'series_extended': lambda sid, short=False: record(sid),
+            'series_translation': lambda sid, lang: None,
+            'series_episodes': lambda sid, kind='default', lang=None,
+                page=None: list(cls.EPISODES.get(kind, [])),
+            'episode': lambda eid: None,
+            'episode_extended': lambda eid: None,
+            'episode_translation': lambda eid, lang: None,
+            'theme_url': lambda sid: None,
+        }
+        for fn, stub in stubs.items():
+            cls.saved[fn] = getattr(tvdb, fn)
+            setattr(tvdb, fn, stub)
+        from tvdb_provider import app as app_mod, fanart
+        cls.fanart = fanart
+        cls.client = app_mod.create_app().test_client()
+
+    @classmethod
+    def tearDownClass(cls):
+        for fn, original in cls.saved.items():
+            setattr(tvdb, fn, original)
+
+    def setUp(self):
+        self.fanart._cache.clear()
+        self.fanart._down_until[0] = 0.0
+        patcher = mock.patch.object(self.fanart, '_fetch',
+                                    return_value=FANART)
+        self.fetch = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.key('k')
+
+    def key(self, value, client=''):
+        cfg = self.fanart.config
+        old = (cfg.fanart_api_key, cfg.fanart_client_key)
+        cfg.fanart_api_key, cfg.fanart_client_key = value, client
+        self.addCleanup(setattr, cfg, 'fanart_api_key', old[0])
+        self.addCleanup(setattr, cfg, 'fanart_client_key', old[1])
+
+    def art(self, key):
+        resp = self.client.get('/tvdb/library/metadata/%s/images' % key)
+        self.assertEqual(resp.status_code, 200)
+        return [(i['type'], i['url'])
+                for i in resp.get_json()['MediaContainer']['Image']]
+
+    def test_no_key_adds_nothing_and_asks_nothing(self):
+        self.key('')
+        self.assertNotIn('fa-poster-en',
+                         [url for _, url in self.art('show-78874')])
+        self.fetch.assert_not_called()
+
+    def test_show_art_after_tvdb_with_logo_and_square(self):
+        got = self.art('show-78874')
+        fan = [pair for pair in got if pair[1].startswith('fa-')]
+        # English before German, textless backgrounds first, both logo
+        # kinds, the square art, and no banner.
+        self.assertEqual(fan, [
+            ('coverPoster', 'fa-poster-en'),
+            ('background', 'fa-bg-00'), ('background', 'fa-bg-en'),
+            ('clearLogo', 'fa-logo'), ('clearLogo', 'fa-logo-old'),
+            ('backgroundSquare', 'fa-square')])
+        # TheTVDB's poster stays first, so it stays the default.
+        self.assertEqual(got[0], ('coverPoster', 'tvdb-poster-en'))
+        self.fetch.assert_called_once_with('tv/78874')
+
+    def test_library_language_comes_first(self):
+        resp = self.client.get('/tvdb/library/metadata/show-78874/images'
+                               '?X-Plex-Language=de-DE')
+        urls = [i['url'] for i in resp.get_json()['MediaContainer']['Image']
+                if i['type'] == 'coverPoster' and i['url'].startswith('fa-')]
+        self.assertEqual(urls, ['fa-poster-de', 'fa-poster-en'])
+
+    def test_show_metadata_carries_the_art_too(self):
+        resp = self.client.get('/tvdb/library/metadata/show-78874')
+        show = resp.get_json()['MediaContainer']['Metadata'][0]
+        types = [i['type'] for i in show['Image']]
+        self.assertIn('clearLogo', types)
+        self.assertIn('backgroundSquare', types)
+        self.assertEqual(show['thumb'], 'tvdb-poster-en')
+
+    def test_season_art_is_that_seasons_own(self):
+        # The season's posters for the order in its key, best language
+        # first, then fanart.tv's for the same season - not the show's.
+        self.assertEqual(self.art('season-78874-official-1'), [
+            ('coverPoster', 'tvdb-s1-aired'),
+            ('coverPoster', 'tvdb-s1-aired-de'),
+            ('coverPoster', 'fa-s1')])
+        self.assertEqual(self.art('season-78874-1'),
+                         self.art('season-78874-official-1'))
+
+    def test_season_fanart_in_aired_order_only(self):
+        # fanart.tv numbers seasons by aired order; in DVD order its
+        # season 1 art could belong to a different season.
+        self.assertEqual(self.art('season-78874-dvd-1'),
+                         [('coverPoster', 'tvdb-s1-dvd')])
+
+    def test_fanart_down_is_fast_and_remembered(self):
+        self.fetch.return_value = None
+        first = self.art('show-78874')
+        self.assertEqual(self.art('show-78874'), first)
+        self.assertFalse([u for _, u in first if u.startswith('fa-')])
+        self.assertEqual(self.fetch.call_count, 1)
+
+    def test_fanart_miss_is_cached(self):
+        self.fetch.return_value = {}
+        self.art('show-78874')
+        self.art('show-78874')
+        self.assertEqual(self.fetch.call_count, 1)
+
+    def test_health_never_shows_the_fanart_key(self):
+        self.key('fanart-secret', 'client-secret')
+        body = self.client.get('/health').get_data(as_text=True)
+        self.assertNotIn('fanart-secret', body)
+        self.assertNotIn('client-secret', body)
+        self.assertIn('"enabled":true', body.replace(' ', ''))
+
+
+class FanartClientTest(unittest.TestCase):
+    class Resp(object):
+        def __init__(self, status, body=None):
+            self.status_code, self.body = status, body
+
+        def json(self):
+            if self.body is None:
+                raise ValueError('no json')
+            return self.body
+
+    def setUp(self):
+        from tvdb_provider import fanart
+        self.fanart = fanart
+        mock.patch('time.sleep').start()
+        self.addCleanup(mock.patch.stopall)
+        cfg = fanart.config
+        old = (cfg.fanart_api_key, cfg.fanart_client_key)
+        self.addCleanup(setattr, cfg, 'fanart_api_key', old[0])
+        self.addCleanup(setattr, cfg, 'fanart_client_key', old[1])
+        cfg.fanart_api_key, cfg.fanart_client_key = 'k', ''
+
+    def session(self, *responses):
+        sess = mock.Mock()
+        sess.get.side_effect = list(responses)
+        mock.patch.object(self.fanart, '_session', sess).start()
+        return sess
+
+    def test_one_retry_at_most(self):
+        sess = self.session(*[self.Resp(503)] * 5)
+        self.assertIsNone(self.fanart._fetch('tv/1'))
+        self.assertEqual(sess.get.call_count, 2)
+
+    def test_404_is_nothing_not_an_error(self):
+        self.session(self.Resp(404))
+        self.assertEqual(self.fanart._fetch('tv/1'), {})
+
+    def test_key_sent_as_header_never_in_the_url(self):
+        self.fanart.config.fanart_client_key = 'c'
+        sess = self.session(self.Resp(200, {'name': 'x'}))
+        self.assertEqual(self.fanart._fetch('tv/1'), {'name': 'x'})
+        args, kwargs = sess.get.call_args
+        self.assertEqual((kwargs['headers']['api-key'],
+                          kwargs['headers']['client-key']), ('k', 'c'))
+        self.assertNotIn('k', args[0].rsplit('/', 2)[-2:])
 
 
 if __name__ == '__main__':

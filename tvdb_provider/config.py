@@ -130,6 +130,21 @@ class Config(object):
     # the provider up; this only forces a refresh before that happens.
     token_ttl = _int('TVDB_TOKEN_TTL', 2592000)
 
+    # --- fanart.tv ---
+    # Optional. With a key, fanart.tv's posters, backgrounds, logos and
+    # square art are added to TheTVDB's, so Plex can offer them under Edit.
+    fanart_api_key = _str('FANART_API_KEY').strip().strip('"\'')
+    fanart_client_key = _str('FANART_CLIENT_KEY').strip().strip('"\'')
+    fanart_api_base = _str('FANART_API_BASE',
+                           'https://webservice.fanart.tv/v3')
+    # The library's language goes first; '00' is textless art.
+    fanart_languages = [p.strip().lower() for p in
+                        _str('FANART_LANGUAGES', 'en,00').split(',')
+                        if p.strip()]
+    fanart_max_per_type = _int('FANART_MAX_PER_TYPE', 20)
+    fanart_cache_ttl = _int('FANART_CACHE_TTL', 86400)
+    fanart_timeout = _int('FANART_TIMEOUT', 10)
+
     # --- provider identity ---
     identifier = _str('TVDB_IDENTIFIER', 'tv.plex.agents.custom.tvdb')
     title = _str('TVDB_TITLE', 'TheTVDB')

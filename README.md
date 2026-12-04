@@ -50,6 +50,7 @@ The menu for each show only lists the orders that have episodes. TheTVDB sometim
 - Cast thumbnails from TheTVDB's character images, or the actors' own photos with `TVDB_CAST_IMAGE_TYPE=person`, the way Plex's built-in TheTVDB agent showed them
 - Directors, writers and producers under their own headings rather than in the cast. Episode guest stars, directors and writers too, with `TVDB_EPISODE_PEOPLE=true`
 - Theme music from Plex's own theme library, and the show's logo and square art from TheTVDB
+- Optional fanart.tv artwork. With a free fanart.tv API key, fanart.tv's posters, backgrounds, logos, square art and season posters are added to TheTVDB's, and Plex lists them under **Edit → Poster / Background / Logo / Square Art**. TheTVDB's own poster stays the default
 - Anything TheTVDB hasn't translated falls back to English before the original language, so an untranslated anime in a German library comes through in English rather than romaji. A library set to the show's own language gets the original
 - Switching a library over from Plex's built-in TheTVDB agent keeps every show on the same series. Plex passes along the old agent's id and the provider matches on it instead of searching by title. IMDb and TMDB ids from other agents work the same way
 - `{tvdb-121361}` in a folder name pins a show that keeps matching wrong. `{imdb-tt…}` and `{tmdb-…}` work too, which helps with Sonarr folders that don't carry a TVDB id
@@ -128,6 +129,7 @@ A few things worth knowing:
 - **Your files still need to be numbered for the order you pick.** Plex matches files by the `S01E03` in the filename, and a provider can't change that. If your files are numbered in aired order and you switch the show to DVD, the DVD titles land on the aired-order files.
 - **A refresh doesn't re-match.** Items that failed to match stay unmatched until a new scan or a manual **Fix Match**. Fix Match one show to check things before doing a whole library.
 - **Artwork changes need a Refresh Metadata.** Plex keeps the posters it already has.
+- **For fanart.tv artwork, set `FANART_API_KEY` here** rather than adding a fanart.tv provider to the agent. Plex builds the Edit → Poster, Background, Logo and Square Art lists from the primary provider only, so art from an additional provider can't be picked there.
 - **So do changes to the Episode ordering menu.** Plex stores each show's list of orders, so turning `TVDB_FULL_ORDERS_ONLY` on or off, or TheTVDB adding an order, only shows up after a Refresh Metadata on that show.
 - **If the new agent isn't in the dropdown,** hard-refresh Plex Web (`Ctrl+Shift+R`). The list is cached in the browser.
 - **Language and ratings come from the library.** The language is the library's **General** setting. The country used for age ratings is **Advanced → Certification country**. Change either, then Refresh Metadata.
@@ -149,6 +151,8 @@ Everything is an environment variable. The provider API has no settings page in 
 | `TVDB_CAST_IMAGE_TYPE` | `character` | Cast thumbnails: `character` shows TheTVDB's character image, `person` the actor's own photo (falling back to the character image). From 1.2.0 |
 | `TVDB_THEME_MUSIC` | `true` | Each show's theme song, from Plex's theme library at `tvthemes.plexapp.com`, when it has one. From 1.3.0 |
 | `TVDB_EPISODE_PEOPLE` | `false` | `true` adds each episode's guest stars, director and writers when Plex loads a season. That's one extra call per episode the first time: about 2 seconds for a 13-episode season, then cached. A single episode's refresh shows them either way. From 1.3.0 |
+| `FANART_API_KEY` | | Optional. Adds fanart.tv's posters, backgrounds, logos, square art and season posters. A free key from [fanart.tv](https://fanart.tv/). From 1.3.0 |
+| `FANART_CLIENT_KEY` | | Optional, a fanart.tv VIP member's personal key |
 | `TVDB_MATCH_BY_ID_HINT` | `true` | Use `{tvdb-…}`, `{imdb-…}` and `{tmdb-…}` from folder and file names, and ids passed on from a library's previous agent |
 
 The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider/wiki/Configuration)** wiki page.
@@ -159,7 +163,7 @@ The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider
 
 ### 1.3.0
 
-Nothing to change. Run **Refresh Metadata** on a library to pick up theme music, logos, square art and crew. Directors and writers that used to appear in the cast move to their own headings. Show banners are no longer sent, since Plex never used them.
+Nothing has to change. To get fanart.tv's artwork, add `FANART_API_KEY=your-key` to your `.env` and recreate the container. If you added the Fanart.tv-Provider to an agent, take it out. Then run **Refresh Metadata** on a library to pick up theme music, logos, square art, fanart.tv art and crew. Directors and writers that used to appear in the cast move to their own headings. Show banners are no longer sent, since Plex never used them.
 
 If a library still has episodes stuck as "Episode 1", "Episode 2" from before 1.2.1, see [Recovering unmatched seasons](#recovering-unmatched-seasons).
 
@@ -239,7 +243,7 @@ Every tag is built for `linux/amd64` and `linux/arm64` (from 1.1.1 on), so the s
 python3 tests/test_provider.py
 ```
 
-TheTVDB is stubbed, so no key is needed. Most of the tests were written for a bug that actually happened: the config fallbacks, the many names Plex uses for the same hint, id hints and GUIDs from other agents, artwork language ranking, the cache, and how episode orders are listed, requested and carried in keys. The language and country tests check every code in the lookup tables against TheTVDB's own list, so a wrong code fails the build.
+TheTVDB is stubbed, so no key is needed. Most of the tests were written for a bug that actually happened: the config fallbacks, the many names Plex uses for the same hint, id hints and GUIDs from other agents, artwork language ranking, fanart.tv art and what happens when fanart.tv is down, the cache, and how episode orders are listed, requested and carried in keys. The language and country tests check every code in the lookup tables against TheTVDB's own list, so a wrong code fails the build.
 
 ## Documentation
 
@@ -265,12 +269,13 @@ Python 3.9+ (`python:3.15-slim` in the image), Flask, gunicorn, `requests`, an i
 - [Plex metadata providers API](https://developer.plex.tv/pms/), the spec this follows
 - [Custom metadata providers announcement](https://forums.plex.tv/t/announcement-custom-metadata-providers/934384)
 - [TheTVDB v4 API](https://github.com/thetvdb/v4-api)
+- [fanart.tv](https://fanart.tv/), for the optional artwork and an API key
 - [Issues](https://github.com/o51r15/TheTVDB-Provider/issues)
 
 ## Related projects
 
 - [TVmaze-Provider](https://github.com/o51r15/TVmaze-Provider) is the same kind of provider for TVmaze. It needs no API key, and its DVD release and other alternate episode orders show up in the same Episode ordering menu.
-- [Fanart.tv-Provider](https://github.com/o51r15/Fanart.tv-Provider) adds fanart.tv posters, backgrounds, clear logos and banners. It goes under this provider in the same agent as an additional provider, and picks up the TheTVDB id this one matched.
+- [Fanart.tv-Provider](https://github.com/o51r15/Fanart.tv-Provider) is retired. It added fanart.tv art as an additional provider under this one, but Plex only offers art from the primary provider in its Edit lists, so fanart.tv is built into this provider (and TVmaze-Provider) instead. If you added it to an agent, remove it and set `FANART_API_KEY` here.
 
 ## Contributing
 
@@ -278,4 +283,4 @@ Bug reports are the most useful thing you can send, and so are corrections to th
 
 ## License
 
-[MIT](LICENSE). This is an independent project, not affiliated with Plex or TheTVDB. TheTVDB data is under their terms, and you supply your own API key.
+[MIT](LICENSE). This is an independent project, not affiliated with Plex, TheTVDB or fanart.tv. TheTVDB data is under their terms, and you supply your own API key. The optional artwork comes from [fanart.tv](https://fanart.tv/) and its contributors, through fanart.tv's API with your own key.
