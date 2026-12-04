@@ -86,7 +86,7 @@ To update: `docker compose pull && docker compose up -d`. If you're coming from 
 ```yaml
 services:
   tvdb-provider:
-    image: ghcr.io/o51r15/tvdb-provider:latest   # or pin a version, e.g. :1.2.0
+    image: ghcr.io/o51r15/tvdb-provider:latest   # or pin a version, e.g. :1.2.1
     container_name: tvdb-provider
     restart: unless-stopped
     ports:
@@ -152,6 +152,10 @@ The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider
 
 `docker compose pull && docker compose up -d` gets the newest release. Most releases need nothing else. These ones do:
 
+### 1.2.1
+
+Fixes seasons that never matched, which left their episodes as "Episode 1", "Episode 2" and so on, typically in a library that used Plex's own agent before. After updating, run **Fix Match** on an affected show and pick the same series, once; new seasons match on their own from then on.
+
 ### 1.2.0
 
 Nothing to change. There's a new setting, `TVDB_CAST_IMAGE_TYPE=person`, for actors' own photos as cast thumbnails in place of TheTVDB's character images. An API key pasted without its dashes now works, and a key TheTVDB refuses gets an error that says what's wrong with it.
@@ -190,9 +194,9 @@ Some of how Plex talks to providers isn't documented, and I found most of it by 
 |---|---|---|
 | `ghcr.io/o51r15/tvdb-provider:dev` | On every push to `main` | Yes, follows the latest commit |
 | `ghcr.io/o51r15/tvdb-provider:latest` | On tagged releases | Yes, follows the newest release |
-| `ghcr.io/o51r15/tvdb-provider:1.2.0` | For that release | No. Pin to this |
+| `ghcr.io/o51r15/tvdb-provider:1.2.1` | For that release | No. Pin to this |
 
-Image tags have no `v` in front, even though git tags do: `git tag v1.2.0` builds `:1.2.0`. `:dev` is where changes land first and can break.
+Image tags have no `v` in front, even though git tags do: `git tag v1.2.1` builds `:1.2.1`. `:dev` is where changes land first and can break.
 
 Every tag is built for `linux/amd64` and `linux/arm64` (from 1.1.1 on), so the same image name works on an x86 server, a Raspberry Pi 4 or 5, an Apple silicon Mac, or an ARM NAS. Docker picks the right one.
 

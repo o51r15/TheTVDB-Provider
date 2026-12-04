@@ -800,6 +800,76 @@ class EpisodeOrderTest(unittest.TestCase):
         season = response.get_json()['MediaContainer']['Metadata'][0]
         self.assertEqual(season['ratingKey'], 'season-78874-official-1')
 
+    def season_match(self, body, rows):
+        """POST a season match with title search stubbed. Returns
+        (season ratingKey or None, episode count, (query, year) searched)."""
+        searched = []
+        saved = tvdb.search
+
+        def fake_search(query, year=None, *args, **kwargs):
+            searched.append((query, year))
+            return [dict(r) for r in rows]
+        tvdb.search = fake_search
+        try:
+            response = self.client.post(
+                '/tvdb/library/metadata/matches',
+                json=dict({'type': 3, 'index': 1, 'includeChildren': 1},
+                          **body))
+            self.assertEqual(response.status_code, 200)
+            items = response.get_json()['MediaContainer'].get('Metadata', [])
+        finally:
+            tvdb.search = saved
+        if not items:
+            return None, 0, searched
+        children = (items[0].get('Children') or {}).get('Metadata', [])
+        return items[0]['ratingKey'], len(children), searched
+
+    FIREFLY_ROWS = [
+        # A different show first, as a fuzzy search ranks it: the name
+        # that matches the title must still win.
+        {'tvdb_id': '500', 'name': 'Firefly Lane'},
+        {'tvdb_id': '78874', 'name': 'Firefly', 'year': '2002'},
+    ]
+
+    def test_season_with_plex_parent_guid_found_by_title(self):
+        # #16: a library that was on Plex's own agent. The season's parent
+        # carries a plex:// id, which used to mean no match, and the whole
+        # season stayed "Episode N" placeholders.
+        key, episodes, searched = self.season_match(
+            {'parentGuid': 'plex://show/66472d53d2b7492ad1c5101a',
+             'parentTitle': 'Firefly'}, self.FIREFLY_ROWS)
+        self.assertEqual(key, 'season-78874-official-1')
+        self.assertEqual(episodes, 2)
+        self.assertEqual(searched[0][0], 'Firefly')
+
+    def test_season_with_only_a_file_path_uses_the_show_folder(self):
+        key, _, searched = self.season_match(
+            {'filename': 'TV\\Firefly (2002)\\Season 1\\'
+                         'Firefly - S01E01 - Serenity.mkv'},
+            self.FIREFLY_ROWS)
+        self.assertEqual(key, 'season-78874-official-1')
+        self.assertEqual(searched[0], ('Firefly', '2002'))
+
+    def test_season_title_search_ignores_punctuation(self):
+        rows = [{'tvdb_id': '500', 'name': 'Something Else'},
+                {'tvdb_id': '78874', 'name': 'Harry Potter: Wizards of Baking'}]
+        key, _, _ = self.season_match(
+            {'parentTitle': 'Harry Potter - Wizards of Baking'}, rows)
+        self.assertEqual(key, 'season-78874-official-1')
+
+    def test_season_with_an_id_does_not_search(self):
+        key, _, searched = self.season_match(
+            {'parentGuid': 'tvdb-78874', 'parentTitle': 'Firefly'},
+            self.FIREFLY_ROWS)
+        self.assertEqual(key, 'season-78874-official-1')
+        self.assertEqual(searched, [])
+
+    def test_season_with_nothing_to_go_on_is_no_match(self):
+        key, _, searched = self.season_match(
+            {'parentGuid': 'plex://show/abc'}, self.FIREFLY_ROWS)
+        self.assertIsNone(key)
+        self.assertEqual(searched, [])
+
     SERIES_TR = {
         ('78874', 'deu'): {'name': 'Firefly', 'overview': 'Deutsch'},
         ('78874', 'eng'): {'name': 'Firefly', 'overview': 'English'},

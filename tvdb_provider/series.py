@@ -635,6 +635,29 @@ def seasons_from(episodes, order):
 
 # --------------------------------------------------------------- the provider
 
+# Where a season match carries the title of its show.
+SHOW_TITLE_KEYS = ('parentTitle', 'grandparentTitle', 'showTitle')
+SEASON_FOLDER_RE = re.compile(r'^(season\s*\d+|specials|s\d{1,2})$', re.I)
+
+
+def show_folder(path):
+    """The show's folder out of a file path, or ''.
+
+    'TV\\Firefly (2002)\\Season 1\\x.mkv' -> 'Firefly (2002)': the folder
+    above a season folder, else the file's own folder.
+    """
+    parts = [p for p in re.split(r'[\\/]', mapping.text_of(path)) if p]
+    for i in range(len(parts) - 1, 0, -1):
+        if SEASON_FOLDER_RE.match(parts[i].strip()):
+            return parts[i - 1]
+    return parts[-2] if len(parts) >= 2 else ''
+
+
+def _comparable(text):
+    """A title reduced to letters and digits, for 'is this the same name'."""
+    return re.sub(r'[^0-9a-z]', '', mapping.text_of(text).lower())
+
+
 def make_tv_provider(name, identifier, title):
     """The provider. Each show offers its own orders through SeasonType."""
     bp = Blueprint(name, __name__)
@@ -845,12 +868,57 @@ def make_tv_provider(name, identifier, title):
         total = len(items)
         return box(items[start:start + size], offset=start, total=total)
 
+    def series_from_title(hints):
+        """The show a season belongs to, by searching its title.
+
+        A season carries no id this provider can read when its show was
+        matched by another agent (Plex's own agent leaves plex:// ids), or
+        when Plex sends only titles. Answering that with no match left the
+        whole season unmatched for good - every episode an "Episode N"
+        placeholder that no refresh repairs (#16). So the show's title, or
+        failing that its folder in the filename, is searched the way a
+        show match is. The result whose name matches the title wins, else
+        the first one, as Plex's automatic match takes the top result.
+        """
+        raw = mapping.text_of(mapping.hint(hints, SHOW_TITLE_KEYS))
+        if not raw and config.match_by_filename:
+            raw = show_folder(mapping.hint(hints, mapping.FILE_KEYS))
+        query = mapping.clean_title(raw)
+        if not query:
+            return None
+        year = mapping.hint_year({'title': raw})
+        results = tvdb.search(query, year=year)
+        if not results and year:
+            results = tvdb.search(query)
+        wanted = _comparable(query)
+        best = None
+        for row in results:
+            if not isinstance(row, dict):
+                continue
+            found = mapping.text_of(row.get('tvdb_id') or row.get('id'))
+            found = found.split('-')[-1]
+            if not found.isdigit():
+                continue
+            names = [row.get('name')] + list(
+                (row.get('translations') or {}).values()
+                if isinstance(row.get('translations'), dict) else [])
+            if any(_comparable(n) == wanted for n in names):
+                best = found
+                break
+            best = best or found
+        if best:
+            log.info('[%s] season match: show %s found by searching %r',
+                     name, best, query)
+        return best
+
     def match_season(hints):
         series_id = series_from_hints(hints)
         if not series_id:
             parent = mapping.hint(hints, ('parentGuid', 'grandparentGuid'))
             series_id = mapping.extract_tvdb_id(parent) or \
                 mapping.guid_tvdb_id({'guid': parent}, identifier)
+        if not series_id:
+            series_id = series_from_title(hints)
         if not series_id:
             return box([])
 
