@@ -80,7 +80,7 @@ jobs:
         run: |
           $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { 'dev' }
           Copy-Item windows/dist/tvdb-provider.exe "tvdb-provider-$v-windows.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tvdb-provider-windows
           path: tvdb-provider-*-windows.exe
