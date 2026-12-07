@@ -209,9 +209,11 @@ docker exec -e PLEX_TOKEN tvdb-provider python tools/rematch_unmatched.py --plex
 docker exec -e PLEX_TOKEN tvdb-provider python tools/rematch_unmatched.py --plex http://<plex-ip>:32400 --apply
 ```
 
-Anywhere else, download [`tools/rematch_unmatched.py`](tools/rematch_unmatched.py) and run it with Python 3.9 or newer; it uses nothing outside the standard library. On Windows: `set PLEX_TOKEN=<token>`, then `python rematch_unmatched.py --plex http://<plex-ip>:32400`.
+Anywhere else, download [`tools/rematch_unmatched.py`](tools/rematch_unmatched.py) and run it with Python 3.9 or newer; it uses nothing outside the standard library. On Windows, in the folder you saved it to: in PowerShell `$env:PLEX_TOKEN = "<token>"`, in cmd `set PLEX_TOKEN=<token>`, then `python rematch_unmatched.py --plex http://<plex-ip>:32400`.
 
-`--library "TV Shows"` limits it to one library, and `--agent` is for a provider whose `TVDB_IDENTIFIER` you changed. A show with nothing matched at all is left out; that one needs **Fix Match**.
+It only checks TV libraries on the provider's agent, and prints a `<library>: checking N shows` line for each. If none is on the agent, it lists your libraries and their agents instead. It also lists shows it can't re-match, with nothing matched at all or with seasons from different series; those need Fix Match.
+
+`--library "TV Shows"` limits it to one library, and `--agent` is for a provider whose `TVDB_IDENTIFIER` you changed.
 
 ## Endpoints
 

@@ -15,6 +15,11 @@ already matched to, which matches its seasons and episodes again.
 The first form only lists what it would change. Your Plex token is read
 from the PLEX_TOKEN environment variable or --token, and is never printed.
 Standard library only, Python 3.9+.
+
+What it can't fix, and lists instead: a show with nothing matched at all
+(no TheTVDB id on the show or any season, so there's nothing to re-match
+it to), and a show whose seasons point at more than one series. Both need
+Fix Match in Plex.
 """
 import argparse
 import json
@@ -95,15 +100,21 @@ def series_from_guid(guid, agent):
     return None
 
 
-def show_libraries(plex, agent, names=None):
-    libs = []
-    for d in plex.get('/library/sections').get('Directory') or []:
-        if d.get('type') != 'show' or d.get('agent') != agent:
-            continue
-        if names and d.get('title') not in names:
-            continue
-        libs.append(d)
-    return libs
+def plural(n, one, many=None):
+    return '%d %s' % (n, one if n == 1 else (many or one + 's'))
+
+
+class Scan(object):
+    """What a pass over the libraries found, including what it skipped."""
+
+    def __init__(self):
+        self.tv_libraries = []   # (title, agent) of every TV library
+        self.checked = []        # (title, number of shows) actually checked
+        self.missing_names = []  # --library names not found on the agent
+        self.shows = 0           # shows checked
+        self.affected = []       # (library, show, n seasons, n episodes)
+        self.not_matched = []    # (library, show): nothing of ours at all
+        self.mixed = []          # (library, show, [series ids])
 
 
 def check_show(plex, show, agent, seasons=None):
@@ -118,37 +129,58 @@ def check_show(plex, show, agent, seasons=None):
     return bad_seasons, bad_episodes
 
 
-def find_affected(plex, agent, names=None, out=sys.stdout):
-    """-> [(library, show, n seasons, n episodes)] for shows on the agent
-    with unmatched seasons or episodes.
+def scan(plex, agent, names=None, out=sys.stdout):
+    """Check every show in the TV libraries on the agent.
 
-    Two shapes: a show that is matched but has unmatched seasons or
-    episodes (#16), and a show still holding another agent's id (plex://)
-    whose seasons did match - the series id is then read from a season.
-    Each show gets a 'target' guid: the one it will be re-matched to. A
-    show with nothing of ours at all is left out; that's a Fix Match.
+    Two shapes can be re-matched: a show that is matched but has
+    unmatched seasons or episodes (#16), and a show still holding another
+    agent's id (plex://) whose seasons did match - the series id is then
+    read from a season. Each gets a 'target' guid: the one it will be
+    re-matched to. Shows that can't be are recorded, not dropped.
     """
-    affected = []
-    for lib in show_libraries(plex, agent, names):
+    result = Scan()
+    tv = [d for d in plex.get('/library/sections').get('Directory') or []
+          if d.get('type') == 'show']
+    result.tv_libraries = [(d.get('title'), d.get('agent')) for d in tv]
+    libs = [d for d in tv if d.get('agent') == agent]
+    if names:
+        titles = set(d.get('title') for d in libs)
+        result.missing_names = [n for n in names if n not in titles]
+        libs = [d for d in libs if d.get('title') in names]
+
+    for lib in libs:
         shows = plex.all_items('/library/sections/%s/all' % lib['key'])
-        print('%s: checking %d shows' % (lib['title'], len(shows)), file=out)
+        print('%s: checking %s' % (lib['title'], plural(len(shows), 'show')),
+              file=out)
+        result.checked.append((lib['title'], len(shows)))
+        result.shows += len(shows)
         for show in shows:
             seasons = plex.all_items('/library/metadata/%s/children'
                                      % show['ratingKey'])
             if ours(show.get('guid'), agent):
                 target = show['guid']
             else:
-                ids = {series_from_guid(s.get('guid'), agent) for s in seasons}
+                ids = set(series_from_guid(s.get('guid'), agent)
+                          for s in seasons)
                 ids.discard(None)
-                if len(ids) != 1:
+                if not ids:
+                    result.not_matched.append((lib['title'], show))
+                    continue
+                if len(ids) > 1:
+                    result.mixed.append((lib['title'], show, sorted(ids)))
                     continue
                 target = '%s://show/show-%s' % (agent, ids.pop())
             bad_seasons, bad_episodes = check_show(plex, show, agent, seasons)
             if bad_seasons or bad_episodes or target != show.get('guid'):
                 show = dict(show, target=target)
-                affected.append((lib['title'], show, len(bad_seasons),
-                                 len(bad_episodes)))
-    return affected
+                result.affected.append((lib['title'], show, len(bad_seasons),
+                                        len(bad_episodes)))
+    return result
+
+
+def find_affected(plex, agent, names=None, out=sys.stdout):
+    """-> [(library, show, n seasons, n episodes)] that can be re-matched."""
+    return scan(plex, agent, names, out).affected
 
 
 def rematch(plex, show, timeout=300):
@@ -177,7 +209,49 @@ def stuck_on(show, busy):
     return bool(title) and any(b.lower().startswith(title) for b in busy)
 
 
-def main(argv=None):
+def report_nothing_checked(result, agent, names, out):
+    """Explain why no show was checked. Always an error: exit 2."""
+    if not result.tv_libraries:
+        print('Plex has no TV libraries, so nothing was checked.', file=out)
+        return 2
+    on_agent = [t for t, a in result.tv_libraries if a == agent]
+    if not on_agent:
+        print('No TV library uses the agent %s, so nothing was checked.'
+              % agent, file=out)
+        print('TV libraries on this server and their agents:', file=out)
+        for title, lib_agent in result.tv_libraries:
+            print('  %s: %s' % (title, lib_agent), file=out)
+        print('If one of them is on TheTVDB-Provider with a changed '
+              'TVDB_IDENTIFIER, run again with --agent and that agent.',
+              file=out)
+        return 2
+    print('No TV library on %s is called %s, so nothing was checked.'
+          % (agent, ', '.join('"%s"' % n for n in result.missing_names)),
+          file=out)
+    print('TV libraries on %s: %s' % (agent, ', '.join(on_agent)), file=out)
+    return 2
+
+
+def report_skipped(result, out):
+    if result.not_matched:
+        print('\n%s with nothing matched. There is no TheTVDB id on the '
+              'show or any of its seasons to re-match to, so this script '
+              'leaves them alone. Use Fix Match in Plex for these:'
+              % plural(len(result.not_matched), 'show'), file=out)
+        for lib, show in result.not_matched:
+            print('  [%s] %s' % (lib, show.get('title')), file=out)
+    if result.mixed:
+        print('\n%s whose seasons point at different TheTVDB series. This '
+              "script can't tell which is right, so it leaves them alone. "
+              'Use Fix Match in Plex for these:'
+              % plural(len(result.mixed), 'show'), file=out)
+        for lib, show, ids in result.mixed:
+            print('  [%s] %s: series %s'
+                  % (lib, show.get('title'), ', '.join(ids)), file=out)
+
+
+def main(argv=None, plex=None, out=None):
+    out = out or sys.stdout
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--plex', default='http://127.0.0.1:32400',
                     help='your Plex server, e.g. http://192.168.1.10:32400')
@@ -195,74 +269,128 @@ def main(argv=None):
     ap.add_argument('--wait', type=float, default=60.0,
                     help='seconds to let Plex finish before re-checking')
     args = ap.parse_args(argv)
-    if not args.token:
-        ap.error('set PLEX_TOKEN or pass --token')
+    if not args.token and plex is None:
+        ap.error('set the PLEX_TOKEN environment variable or pass --token')
 
-    plex = Plex(args.plex, args.token)
+    plex = plex or Plex(args.plex, args.token)
     try:
-        affected = find_affected(plex, args.agent, args.library)
+        result = scan(plex, args.agent, args.library, out)
     except urllib.error.HTTPError as exc:
-        print('Plex answered HTTP %s. Check the address and token.'
-              % exc.code, file=sys.stderr)
+        if exc.code == 401:
+            print('Plex rejected the token (HTTP 401). Check PLEX_TOKEN.',
+                  file=out)
+        else:
+            print('Plex answered HTTP %s. Check that %s is your Plex '
+                  'server.' % (exc.code, args.plex), file=out)
         return 2
     except (urllib.error.URLError, OSError) as exc:
-        print('Could not reach Plex at %s: %s' % (args.plex, exc),
-              file=sys.stderr)
+        print('Could not reach Plex at %s: %s' % (args.plex, exc), file=out)
         return 2
 
-    if not affected:
-        print('Nothing to fix: every season and episode is matched.')
+    if not result.checked:
+        return report_nothing_checked(result, args.agent, args.library, out)
+    if result.missing_names:
+        print('Skipped: no TV library on %s is called %s.'
+              % (args.agent, ', '.join('"%s"' % n
+                                       for n in result.missing_names)),
+              file=out)
+
+    where = plural(len(result.checked), 'library', 'libraries')
+    report_skipped(result, out)
+    skipped = len(result.not_matched) + len(result.mixed)
+
+    if not result.affected:
+        if skipped:
+            print('\nNothing this script can re-match. %s checked in %s; '
+                  'use Fix Match in Plex for the %s listed above.'
+                  % (plural(result.shows, 'show'), where,
+                     plural(skipped, 'show')), file=out)
+        else:
+            print('\nAll %s checked in %s are fully matched. Nothing to do.'
+                  % (plural(result.shows, 'show'), where), file=out)
         return 0
-    print('\n%d show(s) with unmatched seasons or episodes:' % len(affected))
-    for lib, show, n_seasons, n_eps in affected:
+
+    print('\n%s this script can re-match:'
+          % plural(len(result.affected), 'show'), file=out)
+    for lib, show, n_seasons, n_eps in result.affected:
         note = '' if show['target'] == show.get('guid') else \
             ' (show itself not matched; will match it to %s)' % \
             show['target'].split('://', 1)[1]
-        print('  [%s] %s: %d season(s), %d episode(s) unmatched%s'
-              % (lib, show.get('title'), n_seasons, n_eps, note))
+        print('  [%s] %s: %s, %s unmatched%s'
+              % (lib, show.get('title'), plural(n_seasons, 'season'),
+                 plural(n_eps, 'episode'), note), file=out)
     if not args.apply:
-        print('\nNothing changed. Run again with --apply to re-match them.')
+        print('\nNothing changed. Run again with --apply to re-match the %s '
+              'above.' % plural(len(result.affected), 'show'), file=out)
+        if skipped:
+            print('--apply leaves the %s needing Fix Match alone.'
+                  % plural(skipped, 'show'), file=out)
         return 0
 
     busy = busy_titles(plex)
-    stuck = [s for _, s, _, _ in affected if stuck_on(s, busy)]
+    stuck = [s for _, s, _, _ in result.affected if stuck_on(s, busy)]
     if stuck:
         print('\nPlex is still busy updating: %s. If that never finishes, '
               'restart Plex Media Server first: a stuck update blocks the '
-              're-match.' % ', '.join(s.get('title') for s in stuck))
+              're-match.' % ', '.join(s.get('title') for s in stuck),
+              file=out)
 
-    print('\nRe-matching...')
-    for _, show, _, _ in affected:
+    print('\nRe-matching...', file=out)
+    for _, show, _, _ in result.affected:
         try:
             rematch(plex, show)
-            print('  %s: re-match requested' % show.get('title'))
+            print('  %s: re-match requested' % show.get('title'), file=out)
+        except urllib.error.HTTPError as exc:
+            print('  %s: Plex refused the re-match (HTTP %s).'
+                  % (show.get('title'), exc.code), file=out)
         except (urllib.error.URLError, OSError) as exc:
             # TimeoutError is an OSError. One slow show shouldn't stop the
             # rest; the re-check below says whether it took.
-            print('  %s: no answer from Plex (%s). If Plex is stuck '
-                  'updating it, restart Plex and run this again.'
-                  % (show.get('title'), exc))
+            print('  %s: no answer from Plex (%s). It may still be working '
+                  'on it, or be stuck updating this show: if it stays '
+                  'unmatched, restart Plex and run this again.'
+                  % (show.get('title'), exc), file=out)
         time.sleep(args.pause)
 
-    print('\nWaiting %d seconds for Plex to finish...' % args.wait)
+    print('\nWaiting %d seconds for Plex to finish, then checking again...'
+          % args.wait, file=out)
     time.sleep(args.wait)
     left = 0
-    for _, show, _, _ in affected:
+    for _, show, _, _ in result.affected:
         seasons, episodes = check_show(plex, show, args.agent)
         now = plex.get('/library/metadata/%s' % show['ratingKey'])
         now = (now.get('Metadata') or [{}])[0].get('guid')
         if seasons or episodes or not ours(now, args.agent):
             left += 1
-            print('  %s: still %d season(s), %d episode(s) unmatched'
-                  % (show.get('title'), len(seasons), len(episodes)))
+            print('  %s: still %s, %s unmatched%s'
+                  % (show.get('title'), plural(len(seasons), 'season'),
+                     plural(len(episodes), 'episode'),
+                     '' if ours(now, args.agent) else
+                     ', show itself not matched'), file=out)
         else:
-            print('  %s: fixed' % show.get('title'))
+            print('  %s: fixed' % show.get('title'), file=out)
+    total = len(result.affected)
     if left:
-        print('\n%d show(s) not fixed yet. Plex may still be working: run '
-              'it again in a few minutes.' % left)
-        return 1
-    return 0
+        print('\n%d of %s fixed, %d not.' % (total - left,
+                                              plural(total, 'show'), left),
+              file=out)
+        print('Plex may still be working on them: wait a few minutes and run '
+              'this again, or use --wait 300. If the same shows stay on the '
+              "list, their files don't match a season or episode TheTVDB has "
+              "in the show's episode order: check the file numbering and the "
+              "show's Episode ordering in Plex, or use Fix Match.", file=out)
+    else:
+        print('\nAll %s fixed.' % plural(total, 'show'), file=out)
+    if skipped:
+        print('Still to do by hand: Fix Match in Plex for the %s listed '
+              'earlier.' % plural(skipped, 'show'), file=out)
+    return 1 if left else 0
 
 
 if __name__ == '__main__':
+    try:
+        # A show title the console can't encode shouldn't stop the run.
+        sys.stdout.reconfigure(errors='replace')
+    except (AttributeError, ValueError):
+        pass
     sys.exit(main())

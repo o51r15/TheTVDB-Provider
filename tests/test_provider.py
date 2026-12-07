@@ -768,6 +768,139 @@ class RematchToolTest(unittest.TestCase):
                                            out=io.StringIO())
         self.assertEqual(affected, [])
 
+    # What it says must match what it checked (1.3.1). 1.3.0 said
+    # "Nothing to fix: every season and episode is matched" when no
+    # library was on the agent, when --library named nothing, and when
+    # the only problem was a show with nothing matched.
+
+    def run_tool(self, plex, *args):
+        out = io.StringIO()
+        rc = self.tool.main(['--token', 'x', '--pause', '0', '--wait', '0']
+                            + list(args), plex=plex, out=out)
+        return rc, out.getvalue()
+
+    def test_no_library_on_the_agent_is_an_error(self):
+        plex = self.FakePlex({'/library/sections': {'Directory': [
+            {'key': '2', 'title': 'TV Shows', 'type': 'show',
+             'agent': 'tv.plex.agents.series'}]}})
+        rc, text = self.run_tool(plex)
+        self.assertEqual(rc, 2)
+        self.assertIn('No TV library uses the agent ' + self.AGENT, text)
+        self.assertIn('TV Shows: tv.plex.agents.series', text)
+        self.assertNotIn('matched', text.replace('unmatched', ''))
+
+    def test_unknown_library_name_is_an_error(self):
+        rc, text = self.run_tool(self.plex(), '--library', 'Nope')
+        self.assertEqual(rc, 2)
+        self.assertIn('called "Nope"', text)
+        self.assertIn('TV libraries on %s: TV' % self.AGENT, text)
+
+    def test_show_with_nothing_matched_is_reported(self):
+        own = self.AGENT + '://'
+        plex = self.FakePlex({
+            '/library/sections': {'Directory': [
+                {'key': '1', 'title': 'Metadata Test', 'type': 'show',
+                 'agent': self.AGENT}]},
+            '/library/sections/1/all': {'Metadata': [
+                {'ratingKey': '10', 'title': 'Fine',
+                 'guid': own + 'show/show-1'},
+                {'ratingKey': '30', 'title': 'Unmatched show',
+                 'guid': 'local://30'}]},
+            '/library/metadata/10/children': {'Metadata': [
+                {'type': 'season', 'guid': own + 'season/season-1-1'}]},
+            '/library/metadata/10/allLeaves': {'Metadata': [
+                {'guid': own + 'episode/ep-1'}]},
+            '/library/metadata/30/children': {'Metadata': [
+                {'type': 'season', 'guid': 'local://31'}]},
+        })
+        rc, text = self.run_tool(plex)
+        self.assertEqual(rc, 0)
+        self.assertIn('1 show with nothing matched', text)
+        self.assertIn('[Metadata Test] Unmatched show', text)
+        self.assertIn('Nothing this script can re-match', text)
+        self.assertNotIn('fully matched', text)
+
+    def test_seasons_from_two_series_are_reported(self):
+        own = self.AGENT + '://'
+        plex = self.FakePlex({
+            '/library/sections': {'Directory': [
+                {'key': '1', 'title': 'TV', 'type': 'show',
+                 'agent': self.AGENT}]},
+            '/library/sections/1/all': {'Metadata': [
+                {'ratingKey': '60', 'title': 'Mixed',
+                 'guid': 'plex://show/abc'}]},
+            '/library/metadata/60/children': {'Metadata': [
+                {'type': 'season', 'guid': own + 'season/season-11-1'},
+                {'type': 'season', 'guid': own + 'season/season-22-2'}]},
+        })
+        rc, text = self.run_tool(plex)
+        self.assertIn('point at different TheTVDB series', text)
+        self.assertIn('[TV] Mixed: series 11, 22', text)
+        self.assertNotIn('fully matched', text)
+
+    def test_all_matched_says_how_much_was_checked(self):
+        own = self.AGENT + '://'
+        plex = self.FakePlex({
+            '/library/sections': {'Directory': [
+                {'key': '1', 'title': 'TV', 'type': 'show',
+                 'agent': self.AGENT}]},
+            '/library/sections/1/all': {'Metadata': [
+                {'ratingKey': '10', 'title': 'Fine',
+                 'guid': own + 'show/show-1'}]},
+            '/library/metadata/10/children': {'Metadata': [
+                {'type': 'season', 'guid': own + 'season/season-1-1'}]},
+            '/library/metadata/10/allLeaves': {'Metadata': [
+                {'guid': own + 'episode/ep-1'}]},
+        })
+        rc, text = self.run_tool(plex)
+        self.assertEqual(rc, 0)
+        self.assertIn('All 1 show checked in 1 library are fully matched',
+                      text)
+
+    def test_list_only_names_both_kinds_and_changes_nothing(self):
+        plex = self.plex()
+        rc, text = self.run_tool(plex)
+        self.assertEqual(rc, 0)
+        self.assertEqual(plex.puts, [])
+        self.assertIn('2 shows this script can re-match', text)
+        self.assertIn('[TV] Wizards of Baking: 2 seasons, 2 episodes', text)
+        self.assertIn('[TV] Unmatched show', text)
+        self.assertIn('--apply leaves the 1 show needing Fix Match alone',
+                      text)
+
+    def test_apply_rematches_only_what_it_can_and_reports_what_is_left(self):
+        plex = self.plex()
+        rc, text = self.run_tool(plex, '--apply')
+        # The fake Plex never changes, so nothing gets fixed.
+        self.assertEqual(rc, 1)
+        self.assertEqual([p for p, _ in plex.puts],
+                         ['/library/metadata/20/match',
+                          '/library/metadata/50/match'])
+        self.assertIn('0 of 2 shows fixed, 2 not.', text)
+        self.assertIn('Fix Match in Plex for the 1 show listed earlier', text)
+
+    def test_refused_rematch_is_not_called_no_answer(self):
+        import urllib.error
+        plex = self.plex()
+
+        def refuse(path, params=None, timeout=None):
+            raise urllib.error.HTTPError(path, 500, 'boom', {}, None)
+        plex.put = refuse
+        rc, text = self.run_tool(plex, '--apply')
+        self.assertIn('Plex refused the re-match (HTTP 500)', text)
+        self.assertNotIn('no answer from Plex', text)
+
+    def test_bad_token_says_so(self):
+        import urllib.error
+        plex = self.plex()
+
+        def reject(path, params=None):
+            raise urllib.error.HTTPError(path, 401, 'Unauthorized', {}, None)
+        plex.get = reject
+        rc, text = self.run_tool(plex)
+        self.assertEqual(rc, 2)
+        self.assertIn('Plex rejected the token (HTTP 401)', text)
+
 
 class CacheTest(unittest.TestCase):
     def setUp(self):
