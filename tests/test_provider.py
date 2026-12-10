@@ -598,6 +598,20 @@ class ThemeTest(unittest.TestCase):
                 raise tvdb.requests.ConnectionError('down')
             return type('R', (), {'status_code': self.status})()
 
+    def setUp(self):
+        # Off by default from 1.3.1; these tests are about it switched on.
+        tvdb.config.theme_music = True
+        self.addCleanup(lambda: tvdb.config.__dict__.pop('theme_music', None))
+
+    def test_off_by_default(self):
+        # tvthemes.plexapp.com blocks outside requests (Cloudflare 403,
+        # December 2026), so asking it only costs a request per show.
+        cfg = reload_config(TVDB_THEME_MUSIC=None)
+        self.assertFalse(cfg.config.theme_music)
+        cfg = reload_config(TVDB_THEME_MUSIC='true')
+        self.assertTrue(cfg.config.theme_music)
+        reload_config(TVDB_THEME_MUSIC=None)
+
     def lookup(self, status=200, error=False, sid=78874, times=2):
         sess = self.FakeSession(status, error)
         saved = tvdb._session
@@ -628,10 +642,7 @@ class ThemeTest(unittest.TestCase):
 
     def test_setting_off_makes_no_call(self):
         tvdb.config.theme_music = False
-        try:
-            results, calls = self.lookup(200)
-        finally:
-            del tvdb.config.theme_music
+        results, calls = self.lookup(200)
         self.assertEqual(results, [None, None])
         self.assertEqual(calls, [])
 
@@ -653,6 +664,18 @@ class RematchToolTest(unittest.TestCase):
 
         def put(self, path, params=None, timeout=None):
             self.puts.append((path, params))
+
+    class FakeProvider(object):
+        """The provider's answer for a series: (title, year), or None."""
+
+        def __init__(self, shows=None):
+            self.shows = {"354020": ("Abby's", 2019)} if shows is None \
+                else shows
+            self.asked = []
+
+        def show(self, series_id):
+            self.asked.append(series_id)
+            return self.shows.get(series_id)
 
     @classmethod
     def setUpClass(cls):
@@ -697,7 +720,7 @@ class RematchToolTest(unittest.TestCase):
                  'guid': own + 'show/show-450159'},
                 {'ratingKey': '30', 'title': 'Unmatched show',
                  'guid': 'local://30'},
-                {'ratingKey': '50', 'title': "Abby's",
+                {'ratingKey': '50', 'title': "Abby's", 'year': 2019,
                  'guid': 'plex://show/5d9c08ff'}]},
             '/library/metadata/50/children': {'Metadata': [
                 {'type': 'season',
@@ -722,7 +745,8 @@ class RematchToolTest(unittest.TestCase):
     def test_finds_only_matched_shows_with_unmatched_children(self):
         plex = self.plex()
         affected = self.tool.find_affected(plex, self.AGENT,
-                                           out=io.StringIO())
+                                           out=io.StringIO(),
+                                           provider=self.FakeProvider())
         self.assertEqual([(lib, show['title'], s, e, show['target'])
                           for lib, show, s, e in affected],
                          [('TV', 'Wizards of Baking', 2, 2,
@@ -762,6 +786,98 @@ class RematchToolTest(unittest.TestCase):
         self.assertTrue(self.tool.stuck_on({'title': "Abby's"}, busy))
         self.assertFalse(self.tool.stuck_on({'title': 'Firefly'}, busy))
 
+    def rayearth_plex(self):
+        # #16 follow-up: a show still on Plex's own id, whose season 1.2.1
+        # to 1.3.0 matched to the 1994 series of the same name.
+        own = self.AGENT + '://'
+        return self.FakePlex({
+            '/library/sections': {'Directory': [
+                {'key': '1', 'title': 'Anime', 'type': 'show',
+                 'agent': self.AGENT}]},
+            '/library/sections/1/all': {'Metadata': [
+                {'ratingKey': '70', 'title': 'Magic Knight Rayearth',
+                 'year': 2026, 'guid': 'plex://show/66472d53'}]},
+            '/library/metadata/70/children': {'Metadata': [
+                {'type': 'season',
+                 'guid': own + 'season/season-71634-official-1'}]},
+            '/library/metadata/70/allLeaves': {'Metadata': [
+                {'guid': own + 'episode/ep-1'}]},
+        })
+
+    def test_plex_show_is_not_moved_to_a_series_from_another_year(self):
+        plex = self.rayearth_plex()
+        provider = self.FakeProvider(
+            {'71634': ('Magic Knight Rayearth', 1994)})
+        rc, text = self.run_tool(plex, '--apply', provider=provider)
+        self.assertEqual(plex.puts, [])
+        self.assertEqual(provider.asked, ['71634'])
+        self.assertIn('[Anime] Magic Knight Rayearth (2026): seasons on '
+                      'series 71634, but the series is from 1994, the show '
+                      'from 2026', text)
+        self.assertIn('Use Fix Match in Plex for these', text)
+
+    def test_plex_show_is_not_moved_without_the_provider(self):
+        plex = self.rayearth_plex()
+        rc, text = self.run_tool(plex, '--apply',
+                                 provider=self.FakeProvider({}))
+        self.assertEqual(plex.puts, [])
+        self.assertIn("the provider couldn't look the series up", text)
+
+    def test_plex_show_with_a_matching_series_is_rematched(self):
+        plex = self.rayearth_plex()
+        provider = self.FakeProvider(
+            {'71634': ('Magic Knight Rayearth', 2026)})
+        rc, text = self.run_tool(plex, '--apply', provider=provider)
+        self.assertEqual(plex.puts, [('/library/metadata/70/match', {
+            'guid': self.AGENT + '://show/show-71634',
+            'name': 'Magic Knight Rayearth'})])
+
+    def test_plex_show_with_a_differently_named_series_is_left(self):
+        plex = self.rayearth_plex()
+        provider = self.FakeProvider({'71634': ('Rayearth', 2026)})
+        rc, text = self.run_tool(plex, '--apply', provider=provider)
+        self.assertEqual(plex.puts, [])
+        self.assertIn('the series is called "Rayearth"', text)
+
+    def test_series_title_with_a_year_tag_still_agrees(self):
+        # Live: TheTVDB's English title for the 2026 remake.
+        plex = self.rayearth_plex()
+        provider = self.FakeProvider(
+            {'71634': ('Magic Knight Rayearth (2026)', 2026)})
+        rc, text = self.run_tool(plex, '--apply', provider=provider)
+        self.assertEqual(len(plex.puts), 1)
+
+    def test_series_or_show_without_a_year_is_left(self):
+        plex = self.rayearth_plex()
+        provider = self.FakeProvider({'71634': ('Magic Knight Rayearth', None)})
+        rc, text = self.run_tool(plex, '--apply', provider=provider)
+        self.assertEqual(plex.puts, [])
+        self.assertIn('no year to check against', text)
+
+    def test_provider_answering_something_else_is_no_answer(self):
+        # A proxy's page or a bare list at the provider's address used to
+        # raise AttributeError and stop the whole run.
+        bodies = [b'[1, 2]', b'"text"', b'{"MediaContainer": []}',
+                  b'{"MediaContainer": {"Metadata": ["x"]}}', b'not json',
+                  b'{"MediaContainer": {"Metadata": [{"title": "T", '
+                  b'"year": 2001}]}}']
+        got = []
+        for body in bodies:
+            resp = mock.MagicMock()
+            resp.read.return_value = body
+            resp.__enter__.return_value = resp
+            with mock.patch.object(self.tool.urllib.request, 'urlopen',
+                                   return_value=resp):
+                got.append(self.tool.Provider('http://p/tvdb').show('1'))
+        self.assertEqual(got, [None] * 5 + [('T', 2001)])
+
+    def test_comparable_titles(self):
+        c = self.tool.comparable
+        self.assertEqual(c('Harry Potter: Wizards of Baking'),
+                         c('harry potter - wizards of baking'))
+        self.assertNotEqual(c('魔法騎士レイアース'), c('進撃の巨人'))
+        self.assertEqual(c(None), '')
+
     def test_library_filter(self):
         affected = self.tool.find_affected(self.plex(), self.AGENT,
                                            names=['Nope'],
@@ -773,10 +889,12 @@ class RematchToolTest(unittest.TestCase):
     # library was on the agent, when --library named nothing, and when
     # the only problem was a show with nothing matched.
 
-    def run_tool(self, plex, *args):
+    def run_tool(self, plex, *args, **kwargs):
         out = io.StringIO()
         rc = self.tool.main(['--token', 'x', '--pause', '0', '--wait', '0']
-                            + list(args), plex=plex, out=out)
+                            + list(args), plex=plex, out=out,
+                            provider=kwargs.get('provider') or
+                            self.FakeProvider())
         return rc, out.getvalue()
 
     def test_no_library_on_the_agent_is_an_error(self):
@@ -1056,6 +1174,11 @@ class EpisodeOrderTest(unittest.TestCase):
         shows = {'78874': (cls.SERIES, cls.EPISODES),
                  '354020': (cls.PARTIAL, cls.PARTIAL_EPISODES),
                  '500': (cls.AIRING, cls.AIRING_EPISODES)}
+        # The two Magic Knight Rayearths, for the season-by-title tests.
+        for sid, year in (('452013', '2026'), ('71634', '1994')):
+            shows[sid] = (dict(cls.SERIES, id=int(sid),
+                               name='魔法騎士レイアース',
+                               firstAired='%s-01-01' % year), cls.EPISODES)
         record = lambda sid: shows.get(str(sid), (None, {}))[0]
         stubs = {
             'login': lambda: True,
@@ -1085,6 +1208,35 @@ class EpisodeOrderTest(unittest.TestCase):
         response = self.client.get('/tvdb' + path)
         self.assertEqual(response.status_code, 200, path)
         return response.get_json()['MediaContainer']['Metadata']
+
+    def test_episode_still_same_on_metadata_children_and_images(self):
+        # /images called the still a coverPoster while /metadata called
+        # it a snapshot. Found while looking into #20 (not its cause).
+        with mock.patch.dict(self.EPISODES['official'][0],
+                             {'image': 'still-10'}):
+            want = [('snapshot', 'still-10')]
+            ep = self.get('/library/metadata/ep-10-official')[0]
+            self.assertEqual([(i['type'], i['url']) for i in ep['Image']],
+                             want)
+            self.assertEqual(ep['thumb'], 'still-10')
+            kids = self.get(
+                '/library/metadata/season-78874-official-1/children')
+            one = [e for e in kids if e['ratingKey'] == 'ep-10-official']
+            self.assertEqual([(i['type'], i['url']) for i in one[0]['Image']],
+                             want)
+            resp = self.client.get(
+                '/tvdb/library/metadata/ep-10-official/images')
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual([(i['type'], i['url']) for i in
+                              resp.get_json()['MediaContainer']['Image']],
+                             want)
+
+    def test_episode_without_still_has_no_art(self):
+        ep = self.get('/library/metadata/ep-20-official')[0]
+        self.assertNotIn('thumb', ep)
+        self.assertNotIn('Image', ep)
+        resp = self.client.get('/tvdb/library/metadata/ep-20-official/images')
+        self.assertEqual(resp.get_json()['MediaContainer']['Image'], [])
 
     def test_show_lists_orders_in_plex_form_aired_first(self):
         show = self.get('/library/metadata/show-78874')[0]
@@ -1313,6 +1465,44 @@ class EpisodeOrderTest(unittest.TestCase):
         season = response.get_json()['MediaContainer']['Metadata'][0]
         self.assertEqual(season['ratingKey'], 'season-78874-official-1')
 
+    def test_season_match_looks_up_an_imdb_or_tmdb_parent(self):
+        # Captured from Plex: {'type': 3, 'parentTitle': 'Chicago Med',
+        # 'parentYear': 2015, 'parentGuid': 'imdb://tt4655480', ...}. The
+        # season went to the title search although the id was right there.
+        saved = tvdb.search_remote_id, tvdb.search
+        looked, searched = [], []
+
+        def fake_remote(rid):
+            looked.append(rid)
+            return self.FIREFLY_REMOTE.get(rid, [])
+
+        def fake_search(query, *args, **kwargs):
+            searched.append(query)
+            return []
+        tvdb.search_remote_id, tvdb.search = fake_remote, fake_search
+        try:
+            for guid, rid in (('imdb://tt0303461', 'tt0303461'),
+                              ('tmdb://1437', '1437')):
+                del looked[:]
+                response = self.client.post(
+                    '/tvdb/library/metadata/matches', json={
+                        'type': 3, 'index': 1, 'includeChildren': 1,
+                        'parentTitle': 'Something Else', 'parentYear': 2002,
+                        'parentGuid': guid})
+                items = response.get_json()['MediaContainer']['Metadata']
+                self.assertEqual(items[0]['ratingKey'],
+                                 'season-78874-official-1', guid)
+                self.assertEqual(looked, [rid], guid)
+            self.assertEqual(searched, [])
+            # A movie-only answer is no answer: on to the title search.
+            response = self.client.post(
+                '/tvdb/library/metadata/matches', json={
+                    'type': 3, 'index': 1, 'parentTitle': 'Firefly',
+                    'parentGuid': 'tmdb://9999'})
+            self.assertEqual(searched, ['Firefly'])
+        finally:
+            tvdb.search_remote_id, tvdb.search = saved
+
     def season_match(self, body, rows):
         """POST a season match with title search stubbed. Returns
         (season ratingKey or None, episode count, (query, year) searched)."""
@@ -1369,6 +1559,225 @@ class EpisodeOrderTest(unittest.TestCase):
         key, _, _ = self.season_match(
             {'parentTitle': 'Harry Potter - Wizards of Baking'}, rows)
         self.assertEqual(key, 'season-78874-official-1')
+
+    # Live TheTVDB search for "Magic Knight Rayearth" (2026-12-09): the
+    # 1997 OVA first, then the 2026 remake, then the 1994 series. Names
+    # come back in Japanese; the English title is in translations.
+    RAYEARTH_ROWS = [
+        {'tvdb_id': '358557', 'name': 'レイアース (1997)', 'year': '1997',
+         'translations': {'eng': 'Rayearth'}},
+        {'tvdb_id': '452013', 'name': '魔法騎士レイアース', 'year': '2026',
+         'translations': {'eng': 'Magic Knight Rayearth'}},
+        {'tvdb_id': '71634', 'name': '魔法騎士レイアース', 'year': '1994',
+         'translations': {'eng': 'Magic Knight Rayearth'}},
+    ]
+
+    def show_search(self, body, rows):
+        saved = tvdb.search
+        tvdb.search = lambda query, year=None, *a, **k: [dict(r) for r in rows]
+        try:
+            response = self.client.post('/tvdb/library/metadata/matches',
+                                        json=dict({'type': 2}, **body))
+        finally:
+            tvdb.search = saved
+        return [(m['ratingKey'], m['score']) for m in
+                response.get_json()['MediaContainer'].get('Metadata', [])]
+
+    def test_show_search_puts_exact_names_first(self):
+        # TheTVDB's own order put the 1997 OVA "Rayearth" on top, and
+        # Plex's automatic match takes the top result.
+        items = self.show_search({'title': 'Magic Knight Rayearth'},
+                                 self.RAYEARTH_ROWS)
+        self.assertEqual([k for k, _ in items],
+                         ['show-452013', 'show-71634', 'show-358557'])
+        self.assertEqual(items[0][1], 100)
+
+    def test_show_search_year_breaks_a_tie(self):
+        items = self.show_search(
+            {'title': 'Magic Knight Rayearth (1994)'}, self.RAYEARTH_ROWS)
+        self.assertEqual(items[0][0], 'show-71634')
+
+    def test_season_title_search_uses_the_parent_year(self):
+        # #16 follow-up: a remake's season was matched to the 1994 series.
+        for year, expected in ((2026, 'season-452013-official-1'),
+                               (1994, 'season-71634-official-1')):
+            key, _, _ = self.season_match(
+                {'parentGuid': 'plex://show/abc',
+                 'parentTitle': 'Magic Knight Rayearth', 'parentYear': year},
+                self.RAYEARTH_ROWS)
+            self.assertEqual(key, expected, year)
+
+    def test_season_title_search_year_off_by_one_only(self):
+        only_1994 = [self.RAYEARTH_ROWS[2]]
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc',
+             'parentTitle': 'Magic Knight Rayearth', 'parentYear': 1995},
+            only_1994)
+        self.assertEqual(key, 'season-71634-official-1')
+        # A 2026 remake TheTVDB doesn't list must not land on the 1994 show.
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc',
+             'parentTitle': 'Magic Knight Rayearth', 'parentYear': 2026},
+            only_1994)
+        self.assertIsNone(key)
+
+    def test_season_title_search_ignores_a_tag_on_the_name(self):
+        # TheTVDB's own name carries "(2005)"; Plex has the bare title.
+        rows = [{'tvdb_id': '71634', 'name': 'Doctor Who', 'year': '1963'},
+                {'tvdb_id': '452013', 'name': 'Doctor Who (2005)',
+                 'year': '2005'}]
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Doctor Who',
+             'parentYear': 2005}, rows)
+        self.assertEqual(key, 'season-452013-official-1')
+
+    def test_season_title_search_does_not_guess(self):
+        # No result carries the show's name: no match, not the first hit.
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Firefly'},
+            [{'tvdb_id': '500', 'name': 'Firefly Lane'}])
+        self.assertIsNone(key)
+
+    def test_season_title_search_refuses_a_tie(self):
+        # Same name twice and no year to tell them apart: no match.
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc',
+             'parentTitle': 'Magic Knight Rayearth'}, self.RAYEARTH_ROWS)
+        self.assertIsNone(key)
+
+    # Live TheTVDB search for "Firefly" (2026-12-10): a Turkish show whose
+    # English translation is also "Firefly" came back with it.
+    FIREFLY_AND_TRANSLATION_ROWS = [
+        {'tvdb_id': '78874', 'name': 'Firefly', 'year': '2002'},
+        {'tvdb_id': '329088', 'name': 'Ateşböceği', 'year': '2017',
+         'translations': {'eng': 'Firefly'}},
+    ]
+
+    def test_season_title_search_own_name_beats_a_translation(self):
+        # Without a year, 1.3.1's first cut left Firefly and Breaking Bad
+        # unmatched: another show's translated title is the same.
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Firefly'},
+            self.FIREFLY_AND_TRANSLATION_ROWS)
+        self.assertEqual(key, 'season-78874-official-1')
+        # Same year on both: the own name still decides.
+        rows = [dict(r, year='2002') for r in
+                self.FIREFLY_AND_TRANSLATION_ROWS]
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Firefly',
+             'parentYear': 2002}, rows)
+        self.assertEqual(key, 'season-78874-official-1')
+
+    def test_season_title_search_two_shows_with_the_name_need_a_year(self):
+        rows = [{'tvdb_id': '71634', 'name': 'Merlin', 'year': '2008'},
+                {'tvdb_id': '70001', 'name': 'Merlin', 'year': '1998'},
+                {'tvdb_id': '70002', 'name': 'Merlino',
+                 'translations': {'eng': 'Merlin'}, 'year': '2012'}]
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Merlin'}, rows)
+        self.assertIsNone(key)
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Merlin',
+             'parentYear': 2008}, rows)
+        self.assertEqual(key, 'season-71634-official-1')
+
+    def test_season_title_search_translation_alone_still_matches(self):
+        # Kill la Kill's own name on TheTVDB is Japanese; the English
+        # title is only a translation, and it is the only show called that.
+        rows = [{'tvdb_id': '452013', 'name': 'キルラキル', 'year': '2013',
+                 'translations': {'eng': 'Kill la Kill'}},
+                {'tvdb_id': '500', 'name': 'Kill Bill'}]
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Kill la Kill'},
+            rows)
+        self.assertEqual(key, 'season-452013-official-1')
+
+    def year_search(self, body, by_year, anyway):
+        """A season match whose search honours the year the way TheTVDB
+        does: exact year rows when one is given, `anyway` without."""
+        saved = tvdb.search
+        asked = []
+
+        def fake_search(query, year=None, *args, **kwargs):
+            asked.append(year)
+            rows = by_year.get(str(year), []) if year else anyway
+            return [dict(r) for r in rows]
+        tvdb.search = fake_search
+        try:
+            response = self.client.post(
+                '/tvdb/library/metadata/matches',
+                json=dict({'type': 3, 'index': 1}, **body))
+        finally:
+            tvdb.search = saved
+        items = response.get_json()['MediaContainer'].get('Metadata', [])
+        return (items[0]['ratingKey'] if items else None), asked
+
+    def test_season_title_search_asks_again_without_a_year_off_by_one(self):
+        # TheTVDB's year filter is exact and its search fuzzy: Firefly with
+        # 2003 returns other 2003 shows, never the 2002 series.
+        key, asked = self.year_search(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Firefly',
+             'parentYear': 2003},
+            {'2003': [{'tvdb_id': '500', 'name': 'Firefly Lane',
+                       'year': '2003'}]},
+            [{'tvdb_id': '78874', 'name': 'Firefly', 'year': '2002'}])
+        self.assertEqual(key, 'season-78874-official-1')
+        self.assertEqual(asked, ['2003', None])
+
+    def test_season_title_search_off_by_one_with_a_translation_rival(self):
+        # Firefly (2002) a year out from the folder's 2003, plus the 2017
+        # show whose English title is also "Firefly": two named results
+        # and none from 2003, so the one-result year allowance didn't
+        # apply and the season was left unmatched.
+        key, _ = self.year_search(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Firefly',
+             'parentYear': 2003}, {}, self.FIREFLY_AND_TRANSLATION_ROWS)
+        self.assertEqual(key, 'season-78874-official-1')
+        # Two years out is another show, as before.
+        key, _ = self.year_search(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Firefly',
+             'parentYear': 2004}, {}, self.FIREFLY_AND_TRANSLATION_ROWS)
+        self.assertIsNone(key)
+
+    def test_season_title_that_is_a_number_is_not_a_year(self):
+        # The show 1923 (TheTVDB year 2022): its title was read as the
+        # year and the season was left unmatched.
+        key, asked = self.year_search(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': '1923'}, {},
+            [{'tvdb_id': '78874', 'name': '1923', 'year': '2022'}])
+        self.assertEqual(key, 'season-78874-official-1')
+        self.assertEqual(asked, [None])
+        # A bracketed year in the title or folder still counts.
+        key, asked = self.year_search(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Firefly (2002)'},
+            {'2002': [{'tvdb_id': '78874', 'name': 'Firefly',
+                       'year': '2002'}]}, [])
+        self.assertEqual((key, asked), ('season-78874-official-1', ['2002']))
+        key, asked = self.year_search(
+            {'parentGuid': 'plex://show/abc',
+             'filename': 'TV\\Firefly (2002)\\Season 1\\x.mkv'},
+            {'2002': [{'tvdb_id': '78874', 'name': 'Firefly',
+                       'year': '2002'}]}, [])
+        self.assertEqual((key, asked), ('season-78874-official-1', ['2002']))
+
+    def test_season_title_search_by_alias(self):
+        rows = [{'tvdb_id': '78874', 'name': 'Something Else',
+                 'aliases': ['Firefly'], 'year': '2002'}]
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': 'Firefly'}, rows)
+        self.assertEqual(key, 'season-78874-official-1')
+
+    def test_season_title_search_compares_non_latin_titles(self):
+        # A title in Japanese once reduced to '' and equalled any other
+        # Japanese name.
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': '魔法騎士レイアース',
+             'parentYear': 2026}, self.RAYEARTH_ROWS)
+        self.assertEqual(key, 'season-452013-official-1')
+        key, _, _ = self.season_match(
+            {'parentGuid': 'plex://show/abc', 'parentTitle': '進撃の巨人'},
+            self.RAYEARTH_ROWS)
+        self.assertIsNone(key)
 
     def test_season_with_an_id_does_not_search(self):
         key, _, searched = self.season_match(
@@ -1874,6 +2283,67 @@ class FanartTest(unittest.TestCase):
         # season 1 art could belong to a different season.
         self.assertEqual(self.art('season-78874-dvd-1'),
                          [('coverPoster', 'tvdb-s1-dvd')])
+
+    def season_meta(self, path):
+        resp = self.client.get('/tvdb/library/metadata/%s' % path)
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()['MediaContainer']['Metadata']
+
+    def test_season_metadata_carries_its_posters(self):
+        # A season with only a bare thumb showed its show's poster in
+        # Plex; the Image array is what Plex applies. Same posters as
+        # /images, in the same order.
+        for key in ('season-78874-official-1', 'season-78874-dvd-1',
+                    'season-78874-1'):
+            season = self.season_meta(key)[0]
+            got = [(i['type'], i['url']) for i in season['Image']]
+            self.assertEqual(got, [p for p in self.art(key)
+                                   if p[0] == 'coverPoster'], key)
+            self.assertEqual(season['thumb'], got[0][1], key)
+
+    def test_season_background_is_offered_not_applied(self):
+        # fanart.tv's seasonthumb (a 500x281 thumbnail) is a background.
+        # Sent with the season, Plex made it the season's backdrop; it's
+        # only listed under Edit, and never taken as the poster.
+        from tvdb_provider import series
+        bg = {'type': 'background', 'url': 'fa-bg', 'alt': ''}
+        with mock.patch.object(series.fanart, 'season_images',
+                               return_value=[bg]):
+            item = series.make_season(self.SERIES, 1, 'x', 1, '78874', [],
+                                      'official')
+            self.assertNotIn('Image', item)
+            self.assertNotIn('thumb', item)
+            item = series.make_season(self.SERIES, 1, 'x', 1, '78874',
+                                      ['tvdb-s1'], 'official')
+            self.assertEqual([i['type'] for i in item['Image']],
+                             ['coverPoster'])
+            self.assertIn(('background', 'fa-bg'),
+                          self.art('season-78874-official-1'))
+
+    def test_season_match_carries_its_posters(self):
+        # Plex binds a season from the match response; it needs the posters
+        # there as much as in the season's own details.
+        resp = self.client.post('/tvdb/library/metadata/matches', json={
+            'type': 3, 'index': 1, 'includeChildren': 1,
+            'parentGuid': 'tv.plex.agents.custom.tvdb://show/show-78874'})
+        season = resp.get_json()['MediaContainer']['Metadata'][0]
+        self.assertEqual([(i['type'], i['url']) for i in season['Image']],
+                         [('coverPoster', 'tvdb-s1-aired'),
+                          ('coverPoster', 'tvdb-s1-aired-de'),
+                          ('coverPoster', 'fa-s1')])
+        self.assertEqual(season['thumb'], 'tvdb-s1-aired')
+
+    def test_season_children_and_inline_seasons_carry_art(self):
+        want = [('coverPoster', 'tvdb-s1-aired'),
+                ('coverPoster', 'tvdb-s1-aired-de'),
+                ('coverPoster', 'fa-s1')]
+        listed = self.season_meta('show-78874/children')
+        self.assertEqual([(i['type'], i['url']) for i in listed[0]['Image']],
+                         want)
+        show = self.season_meta('show-78874?includeChildren=1')[0]
+        inline = show['Children']['Metadata'][0]
+        self.assertEqual([(i['type'], i['url']) for i in inline['Image']],
+                         want)
 
     def test_fanart_down_is_fast_and_remembered(self):
         self.fetch.return_value = None

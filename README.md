@@ -25,7 +25,7 @@ TheTVDB's API isn't going away. Plex's licence to it is. With your own key the d
 
 ## What it does
 
-Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider looks the show up on TheTVDB v4 and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast and crew, genres, posters, backgrounds, logos, episode stills and theme music.
+Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider looks the show up on TheTVDB v4 and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast and crew, genres, posters, season posters, backgrounds, logos and episode stills.
 
 Each show also tells Plex which TheTVDB episode orders it has. Plex lists them under the show's **Edit → Advanced → Episode ordering**, the same place the built-in agent put them, and you pick one per show.
 
@@ -49,7 +49,8 @@ The menu for each show only lists the orders that have episodes. TheTVDB sometim
 - Season posters matched to the order you picked
 - Cast thumbnails from TheTVDB's character images, or the actors' own photos with `TVDB_CAST_IMAGE_TYPE=person`, the way Plex's built-in TheTVDB agent showed them
 - Directors, writers and producers under their own headings rather than in the cast. Episode guest stars, directors and writers too, with `TVDB_EPISODE_PEOPLE=true`
-- Theme music from Plex's own theme library, and the show's logo and square art from TheTVDB
+- The show's logo and square art from TheTVDB
+- Theme music from Plex's own theme library, off by default because Plex currently blocks outside access to it (see `TVDB_THEME_MUSIC` below)
 - Optional fanart.tv artwork. With a free fanart.tv API key, fanart.tv's posters, backgrounds, logos, square art and season posters are added to TheTVDB's, and Plex lists them under **Edit → Poster / Background / Logo / Square Art**. TheTVDB's own poster stays the default
 - Anything TheTVDB hasn't translated falls back to English before the original language, so an untranslated anime in a German library comes through in English rather than romaji. A library set to the show's own language gets the original
 - Switching a library over from Plex's built-in TheTVDB agent keeps every show on the same series. Plex passes along the old agent's id and the provider matches on it instead of searching by title. IMDb and TMDB ids from other agents work the same way
@@ -90,7 +91,7 @@ To update: `docker compose pull && docker compose up -d`. If you're coming from 
 ```yaml
 services:
   tvdb-provider:
-    image: ghcr.io/o51r15/tvdb-provider:latest   # or pin a version, e.g. :1.3.0
+    image: ghcr.io/o51r15/tvdb-provider:latest   # or pin a version, e.g. :1.3.1
     container_name: tvdb-provider
     restart: unless-stopped
     ports:
@@ -149,7 +150,7 @@ Everything is an environment variable. The provider API has no settings page in 
 | `TVDB_FULL_ORDERS_ONLY` | `false` | `true` only lists an order (DVD, absolute and so on) if it has every released episode. With `false`, partial orders are listed too, and episodes they're missing lose their metadata when picked |
 | `TVDB_EPISODE_CACHE_TTL` | `86400` | Episode lists are the slowest call and rarely change |
 | `TVDB_CAST_IMAGE_TYPE` | `character` | Cast thumbnails: `character` shows TheTVDB's character image, `person` the actor's own photo (falling back to the character image). From 1.2.0 |
-| `TVDB_THEME_MUSIC` | `true` | Each show's theme song, from Plex's theme library at `tvthemes.plexapp.com`, when it has one. From 1.3.0 |
+| `TVDB_THEME_MUSIC` | `false` | `true` adds each show's theme song from Plex's theme library at `tvthemes.plexapp.com`, when it has one. Off by default from 1.3.1: as of December 2026 that site answers with a Cloudflare block page, from home connections, servers and VPNs alike, so the provider can't find any themes. Turn it on if that changes. From 1.3.0 |
 | `TVDB_EPISODE_PEOPLE` | `false` | `true` adds each episode's guest stars, director and writers when Plex loads a season. That's one extra call per episode the first time: about 2 seconds for a 13-episode season, then cached. A single episode's refresh shows them either way. From 1.3.0 |
 | `FANART_API_KEY` | | Optional. Adds fanart.tv's posters, backgrounds, logos, square art and season posters. A free key from [fanart.tv](https://fanart.tv/). From 1.3.0 |
 | `FANART_CLIENT_KEY` | | Optional, a fanart.tv VIP member's personal key |
@@ -160,6 +161,18 @@ The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider
 ## Upgrading
 
 `docker compose pull && docker compose up -d` gets the newest release. Most releases need nothing else. These ones do:
+
+### 1.3.1
+
+Fixes shows and seasons matched to the wrong series ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)). From 1.2.1, a season whose show still had Plex's own `plex://` id was matched by searching the show's title, and the search ignored the year and fell back to the first result. A remake, an OVA or a reboot with the same name could get the season, so its episodes took that other show's titles and summaries. The repair script then re-matched the whole show to that series. Libraries that came from Plex's own agent, anime especially, are the ones affected.
+
+Now a season is only matched to a series with the show's name, and the year decides between series with the same name. After that, a series whose own name is the title beats one that only has it as a translation, so Firefly isn't held up by a foreign show with the same English title. If that can't be settled, the season is left unmatched rather than guessed. A season whose show Plex knows by an IMDb or TMDB id is now looked up by that id instead of by title. Show matches put exact names first too, so a search for a title no longer takes a more popular show with a similar name. The repair script checks the series against the show's title and year before re-matching a show still on a `plex://` id, and lists it for Fix Match if they don't agree.
+
+Updating doesn't undo a wrong match. For a show that's on the wrong series, use **Fix Match** in Plex and pick the right one. The provider log names every season matched by title (`season match: show … found by searching`), which helps find them.
+
+Season posters now reach Plex. Before, every season showed its show's poster, and TheTVDB's season posters were only listed under **Edit → Poster**. Episode stills are now listed under the episode's **Edit → Poster** as well. Run **Refresh Metadata** on a library to pick up both.
+
+Theme music is now off by default. Plex's theme library at `tvthemes.plexapp.com` blocks outside requests, so the provider was checking every show and finding nothing, and shows lost their theme on the next refresh either way. `TVDB_THEME_MUSIC=true` turns the check back on if Plex opens the library up again.
 
 ### 1.3.0
 
@@ -195,7 +208,7 @@ The new provider has a new identifier, so Plex treats it as a different agent an
 
 Before 1.2.1, a season could fail to match ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)), and Plex then keeps its episodes as "Episode 1", "Episode 2" with no metadata. Updating the provider doesn't repair them, because a refresh never re-matches. `tools/rematch_unmatched.py` finds every show on the provider's agent with unmatched seasons or episodes and matches it again to the series it already has, which brings its seasons and episodes back.
 
-1. Update to 1.3.0.
+1. Update to 1.3.1. The script in 1.3.0 could move a show to the wrong series (see [1.3.1](#131)).
 2. **Restart Plex Media Server.** A season that failed this way can leave a stuck "Updating Metadata" task, and while it's stuck Plex won't answer a re-match.
 3. Run the script without `--apply` to see what it would change, then with `--apply` to change it.
 
@@ -212,6 +225,8 @@ docker exec -e PLEX_TOKEN tvdb-provider python tools/rematch_unmatched.py --plex
 Anywhere else, download [`tools/rematch_unmatched.py`](tools/rematch_unmatched.py) and run it with Python 3.9 or newer; it uses nothing outside the standard library. On Windows, in the folder you saved it to: in PowerShell `$env:PLEX_TOKEN = "<token>"`, in cmd `set PLEX_TOKEN=<token>`, then `python rematch_unmatched.py --plex http://<plex-ip>:32400`.
 
 It only checks TV libraries on the provider's agent, and prints a `<library>: checking N shows` line for each. If none is on the agent, it lists your libraries and their agents instead. It also lists shows it can't re-match, with nothing matched at all or with seasons from different series; those need Fix Match.
+
+A show still on Plex's own `plex://` id is only re-matched when the series its seasons are on has the show's title and a year within one of the show's. The script asks the provider for that, at `http://127.0.0.1:8081/tvdb` by default, which inside the container is the provider itself. Run it outside the container and pass `--provider http://<provider-ip>:8081/tvdb`, or set `TVDB_PROVIDER_URL`. If the provider can't be reached, or the series doesn't look like the show, the show is listed for Fix Match and left alone.
 
 `--library "TV Shows"` limits it to one library, and `--agent` is for a provider whose `TVDB_IDENTIFIER` you changed.
 
@@ -233,9 +248,9 @@ Some of how Plex talks to providers isn't documented, and I found most of it by 
 |---|---|---|
 | `ghcr.io/o51r15/tvdb-provider:dev` | On every push to `main` | Yes, follows the latest commit |
 | `ghcr.io/o51r15/tvdb-provider:latest` | On tagged releases | Yes, follows the newest release |
-| `ghcr.io/o51r15/tvdb-provider:1.3.0` | For that release | No. Pin to this |
+| `ghcr.io/o51r15/tvdb-provider:1.3.1` | For that release | No. Pin to this |
 
-Image tags have no `v` in front, even though git tags do: `git tag v1.3.0` builds `:1.3.0`. `:dev` is where changes land first and can break.
+Image tags have no `v` in front, even though git tags do: `git tag v1.3.1` builds `:1.3.1`. `:dev` is where changes land first and can break.
 
 Every tag is built for `linux/amd64` and `linux/arm64` (from 1.1.1 on), so the same image name works on an x86 server, a Raspberry Pi 4 or 5, an Apple silicon Mac, or an ARM NAS. Docker picks the right one.
 

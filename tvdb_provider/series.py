@@ -16,6 +16,7 @@ aired order.
 """
 import logging
 import re
+import unicodedata
 from datetime import date
 
 from flask import Blueprint, jsonify, request
@@ -430,7 +431,7 @@ def series_to_show(series, identifier, extended=None, translations=None,
 
 
 def make_season(series, season_no, identifier, episode_count=None,
-                series_id=None, poster=None, key_order=None):
+                series_id=None, posters=None, key_order=None):
     # The caller passes the id from the requested key so the response
     # echoes the ratingKey Plex asked for; rebuilding it from the record
     # would produce a different key on any alias or redirect, and Plex
@@ -456,13 +457,42 @@ def make_season(series, season_no, identifier, episode_count=None,
     }
     if episode_count is not None:
         item['leafCount'] = episode_count
-    # Only a poster the caller already language-ranked. Taking
+    # Only posters the caller already language-ranked. Taking
     # series['image'] directly is how Arabic and Bulgarian posters reached
     # a library whose shows had English ones: the base field carries no
     # language, so it bypassed the filter entirely.
-    if poster:
-        item['thumb'] = poster
+    #
+    # Seasons used to get a bare `thumb` and no Image array, and every
+    # season in the test library showed its show's poster, with the season
+    # posters only listed under Edit. Shows and episodes, which do send an
+    # Image array, had theirs applied.
+    #
+    # Posters only. fanart.tv's season "background" is its seasonthumb, a
+    # 500x281 thumbnail; as the first background here Plex would make it
+    # the season's backdrop in place of the show's. It's only on /images,
+    # where it's offered rather than applied.
+    images = [img for img in
+              season_images(series_id, season_no, key_order, posters)
+              if img['type'] == 'coverPoster']
+    if images:
+        item['Image'] = images
+        item['thumb'] = images[0]['url']
     return item
+
+
+def season_images(series_id, season_no, order, posters):
+    """A season's art: its TheTVDB posters (already ranked, best first),
+    then fanart.tv's season art in aired order only - fanart.tv numbers
+    seasons the way aired order does, so in another order its art would
+    belong to a different season. /images sends all of it; the season
+    itself carries the posters."""
+    if isinstance(posters, str):
+        posters = [posters]
+    art = [{'type': 'coverPoster', 'url': url, 'alt': ''}
+           for url in (posters or []) if url]
+    if (order or DEFAULT_ORDER) == DEFAULT_ORDER:
+        art += fanart.season_images(series_id, season_no)
+    return art
 
 
 def episode_to_item(ep, identifier, order, series=None, translations=None,
@@ -515,12 +545,28 @@ def episode_to_item(ep, identifier, order, series=None, translations=None,
 
     item.update(mapping.people_by_job(ep))
 
-    still = mapping._image_url(ep.get('image'))
-    if still:
-        item['thumb'] = still
-        item['Image'] = [{'type': 'snapshot', 'url': still,
-                          'alt': item['title']}]
+    art = episode_art(ep, item['title'])
+    if art:
+        item['thumb'] = art[0]['url']
+        item['Image'] = art
     return item
+
+
+def episode_art(ep, title=''):
+    """An episode's still as Plex's Image array: one snapshot, the type
+    Plex's provider docs name for episodes.
+
+    The episode metadata always sent it this way, but /images ran the
+    episode through the show artwork mapping, which calls a record's
+    `image` a coverPoster - so the same picture had two types depending
+    on which endpoint Plex asked. Both now use this.
+    """
+    if not isinstance(ep, dict):
+        return []
+    still = mapping._image_url(ep.get('image'))
+    if not still:
+        return []
+    return [{'type': 'snapshot', 'url': still, 'alt': title or ''}]
 
 
 # ------------------------------------------------------------------- plumbing
@@ -600,13 +646,6 @@ def wants_children():
     return truthy(request.args.get('includeChildren'))
 
 
-def season_posters(series_id, order):
-    """season number -> best poster URL, for the order being served."""
-    return {number: urls[0]
-            for number, urls in season_artwork(series_id, order).items()
-            if urls}
-
-
 def season_artwork(series_id, order):
     """season number -> poster URLs, best first, for the order being served.
 
@@ -680,6 +719,7 @@ def seasons_from(episodes, order):
 # Where a season match carries the title of its show.
 SHOW_TITLE_KEYS = ('parentTitle', 'grandparentTitle', 'showTitle')
 SEASON_FOLDER_RE = re.compile(r'^(season\s*\d+|specials|s\d{1,2})$', re.I)
+BRACKET_YEAR_RE = re.compile(r'\((19\d{2}|20\d{2})\)')
 
 
 def show_folder(path):
@@ -696,8 +736,61 @@ def show_folder(path):
 
 
 def _comparable(text):
-    """A title reduced to letters and digits, for 'is this the same name'."""
-    return re.sub(r'[^0-9a-z]', '', mapping.text_of(text).lower())
+    """A title reduced to letters and digits, for 'is this the same name'.
+
+    Letters in any script count: Japanese, Korean or Cyrillic titles used
+    to reduce to '' here, and '' equalled every other non-Latin name.
+    """
+    text = unicodedata.normalize('NFKC', mapping.text_of(text)).casefold()
+    return re.sub(r'[\W_]+', '', text)
+
+
+TRAILING_TAG_RE = re.compile(r'\s*\([^()]*\)\s*$')
+
+
+def name_forms(text):
+    """The comparable forms of a name: as it is, and without a trailing
+    tag like "(2005)" or "(US)". TheTVDB adds those to tell shows with the
+    same name apart ("Doctor Who (2005)", "Magic Knight Rayearth (2026)"),
+    while Plex usually has the bare title. The year is checked apart."""
+    text = mapping.text_of(text)
+    forms = {_comparable(text)}
+    bare = text
+    while TRAILING_TAG_RE.search(bare):
+        bare = TRAILING_TAG_RE.sub('', bare)
+        forms.add(_comparable(bare))
+    forms.discard('')
+    return forms
+
+
+def row_names(row):
+    """Every name a search row goes by: its name, translations, aliases."""
+    names = [row.get('name')]
+    if isinstance(row.get('translations'), dict):
+        names += list(row['translations'].values())
+    if isinstance(row.get('aliases'), list):
+        names += row['aliases']
+    return [n for n in names if n]
+
+
+def rank_by_title(rows, query, year):
+    """Search rows with the ones named like the query first.
+
+    TheTVDB ranks by popularity, so "Magic Knight Rayearth" comes back
+    with the 1997 OVA "Rayearth" ahead of both series of that name, and
+    Plex's automatic match takes the top result. Exact names come first,
+    those with the right year ahead of the rest; otherwise TheTVDB's
+    order is kept.
+    """
+    wanted = _comparable(query)
+
+    def rank(row):
+        named = bool(wanted) and isinstance(row, dict) and \
+            any(wanted in name_forms(n) for n in row_names(row))
+        right_year = bool(year) and isinstance(row, dict) and \
+            mapping.text_of(row.get('year')) == year
+        return (0 if named else 1, 0 if right_year else 1)
+    return sorted(rows, key=rank)
 
 
 def make_tv_provider(name, identifier, title):
@@ -867,6 +960,7 @@ def make_tv_provider(name, identifier, title):
         if not results and year:
             # A wrong year in a folder name should not cost the match.
             results = tvdb.search(query)
+        results = rank_by_title(results, query, year)
 
         languages = locale.request_languages()
         items = []
@@ -919,38 +1013,103 @@ def make_tv_provider(name, identifier, title):
         whole season unmatched for good - every episode an "Episode N"
         placeholder that no refresh repairs (#16). So the show's title, or
         failing that its folder in the filename, is searched the way a
-        show match is. The result whose name matches the title wins, else
-        the first one, as Plex's automatic match takes the top result.
+        show match is.
+
+        Only a result whose name (or translation, or alias) is the show's
+        title counts, and the show's year (parentYear, or one in the
+        title or folder) picks between results with the same name; after
+        that, a result whose own name (not a translation or alias) is the
+        title. With no such result, or a tie neither settles, this is no
+        match.
+        A wrong guess is worse than none: an unmatched season can be
+        repaired, but a season filed under another series (a remake, an
+        OVA) puts that series' episodes on the files, and the repair tool
+        then re-matched the whole show to it.
         """
         raw = mapping.text_of(mapping.hint(hints, SHOW_TITLE_KEYS))
-        if not raw and config.match_by_filename:
-            raw = show_folder(mapping.hint(hints, mapping.FILE_KEYS))
+        folder = show_folder(mapping.hint(hints, mapping.FILE_KEYS)) \
+            if config.match_by_filename else ''
+        if not raw:
+            raw = folder
         query = mapping.clean_title(raw)
-        if not query:
-            return None
-        year = mapping.hint_year({'title': raw})
-        results = tvdb.search(query, year=year)
-        if not results and year:
-            results = tvdb.search(query)
         wanted = _comparable(query)
-        best = None
-        for row in results:
-            if not isinstance(row, dict):
-                continue
-            found = mapping.text_of(row.get('tvdb_id') or row.get('id'))
-            found = found.split('-')[-1]
-            if not found.isdigit():
-                continue
-            names = [row.get('name')] + list(
-                (row.get('translations') or {}).values()
-                if isinstance(row.get('translations'), dict) else [])
-            if any(_comparable(n) == wanted for n in names):
-                best = found
-                break
-            best = best or found
+        if not query or not wanted:
+            return None
+        # A year in the title or folder only counts in brackets, the way
+        # Plex and Sonarr write it: "Firefly (2002)". A bare number is the
+        # title itself for a show called 1923 or 1883, and taking it as the
+        # year left those seasons unmatched.
+        year = mapping.hint_year({'year': mapping.hint(
+            hints, ('parentYear', 'grandparentYear'))})
+        for text in (raw, folder):
+            found = BRACKET_YEAR_RE.search(mapping.text_of(text))
+            if not year and found:
+                year = found.group(1)
+
+        def named_in(results):
+            named, own_name = [], []
+            for row in results or []:
+                if not isinstance(row, dict):
+                    continue
+                found = mapping.text_of(row.get('tvdb_id') or row.get('id'))
+                found = found.split('-')[-1]
+                if not found.isdigit():
+                    continue
+                if any(wanted in name_forms(n) for n in row_names(row)) and \
+                        found not in [f for f, _ in named]:
+                    named.append((found, mapping.text_of(row.get('year'))))
+                    if wanted in name_forms(row.get('name')):
+                        own_name.append(found)
+            return named, own_name
+
+        results = tvdb.search(query, year=year)
+        named, own_name = named_in(results)
+        if year and not named:
+            # TheTVDB's year filter is exact, and a fuzzy search for the
+            # title still fills the page with other shows from that year.
+            # A year off by one (a folder's year against TheTVDB's first
+            # air date) then never sees the show, so ask again without it.
+            results = tvdb.search(query)
+            named, own_name = named_in(results)
+        if year:
+            same_year = [f for f, y in named if y == year]
+            if len(same_year) == 1:
+                best = same_year[0]
+            elif not same_year and len(named) == 1 and \
+                    named[0][1].isdigit() and \
+                    abs(int(named[0][1]) - int(year)) <= 1:
+                # TheTVDB's year is the first air date; a folder's year can
+                # be off by one. Further out is a different show, such as
+                # a remake TheTVDB doesn't have yet.
+                best = named[0][0]
+            else:
+                best = None
+        else:
+            best = named[0][0] if len(named) == 1 else None
+        if not best:
+            # Still a tie: a show whose own name is the title beats ones
+            # that only match through a translation or alias. Without this,
+            # "Firefly" and "Breaking Bad" stayed unmatched because a
+            # foreign show's translated title is the same. Two shows that
+            # both carry the name (Scrubs, Merlin, a remake) still need
+            # the year.
+            if year:
+                pool = [f for f, y in named if y == year] or \
+                    [f for f, y in named if y.isdigit() and
+                     abs(int(y) - int(year)) <= 1]
+            else:
+                pool = [f for f, _ in named]
+            mine = [f for f in pool if f in own_name]
+            if len(mine) == 1:
+                best = mine[0]
         if best:
-            log.info('[%s] season match: show %s found by searching %r',
-                     name, best, query)
+            log.info('[%s] season match: show %s found by searching %r (%s)',
+                     name, best, query, year or 'no year')
+        else:
+            log.info('[%s] season match: no single show named %r%s among %d '
+                     'results; leaving the season unmatched rather than '
+                     'guess', name, query, ' (%s)' % year if year else '',
+                     len(results))
         return best
 
     def match_season(hints):
@@ -959,6 +1118,13 @@ def make_tv_provider(name, identifier, title):
             parent = mapping.hint(hints, ('parentGuid', 'grandparentGuid'))
             series_id = mapping.extract_tvdb_id(parent) or \
                 mapping.guid_tvdb_id({'guid': parent}, identifier)
+            if not series_id and config.match_by_id_hint:
+                # The show's own IMDb or TMDB id, as Plex sends it for a
+                # show matched elsewhere (seen: parentGuid imdb://tt4655480
+                # for Chicago Med). Looking it up beats searching the title.
+                parsed = mapping.parse_guid(parent, identifier)
+                if parsed and parsed[0] in ('imdb', 'tmdb'):
+                    series_id = series_from_remote(parsed[1])
         if not series_id:
             series_id = series_from_title(hints)
         if not series_id:
@@ -985,7 +1151,7 @@ def make_tv_provider(name, identifier, title):
                      if episode_numbers(e, wanted)[0] == season_no]
         item = make_season(base, season_no, identifier, len(in_season),
                            series_id,
-                           season_posters(series_id, wanted).get(season_no),
+                           season_artwork(series_id, wanted).get(season_no),
                            korder)
         item['score'] = 100
         # Plex sends includeChildren=1 on the season match and binds its
@@ -1065,7 +1231,7 @@ def make_tv_provider(name, identifier, title):
                 if episodes is None:
                     return not_found()
                 counts = seasons_from(episodes, wanted)
-                posters = season_posters(ident, wanted)
+                posters = season_artwork(ident, wanted)
                 # Plex asks for the show with includeChildren=1 and expects
                 # the seasons inline; a bare show reads as having none, so
                 # nothing underneath can ever match.
@@ -1089,7 +1255,7 @@ def make_tv_provider(name, identifier, title):
                          if episode_numbers(e, wanted)[0] == season_no]
             item = make_season(base, season_no, identifier, len(in_season),
                                ident,
-                               season_posters(ident, wanted).get(season_no),
+                               season_artwork(ident, wanted).get(season_no),
                                korder)
             if wants_children():
                 item['Children'] = children_block(
@@ -1154,7 +1320,7 @@ def make_tv_provider(name, identifier, title):
             if episodes is None:
                 return not_found()
             counts = seasons_from(episodes, wanted)
-            posters = season_posters(ident, wanted)
+            posters = season_artwork(ident, wanted)
             seasons = [make_season(base, no, identifier, counts[no], ident,
                                    posters.get(no), korder)
                        for no in sorted(counts)]
@@ -1232,18 +1398,15 @@ def make_tv_provider(name, identifier, title):
         if kind == 'episode':
             ep = tvdb.episode(ident)
             if ep:
-                art = mapping.images_for(ep, mapping.text_of(ep.get('name')))
+                art = episode_art(ep, mapping.text_of(ep.get('name')))
         elif kind == 'season':
             # That season's posters in the order its key names, then
             # fanart.tv's. fanart.tv numbers seasons the way aired order
             # does, so in another order its season art would belong to a
             # different season and is left out.
             korder = key_order or DEFAULT_ORDER
-            art = [{'type': 'coverPoster', 'url': url, 'alt': ''}
-                   for url in season_artwork(ident, korder).get(season_no,
-                                                                [])]
-            if korder == DEFAULT_ORDER:
-                art += fanart.season_images(ident, season_no)
+            art = season_images(ident, season_no, korder,
+                                season_artwork(ident, korder).get(season_no))
         elif kind == 'show':
             # The extended record carries the full artworks array; the base
             # record only has one poster.

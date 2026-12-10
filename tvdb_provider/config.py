@@ -148,7 +148,7 @@ class Config(object):
     # --- provider identity ---
     identifier = _str('TVDB_IDENTIFIER', 'tv.plex.agents.custom.tvdb')
     title = _str('TVDB_TITLE', 'TheTVDB')
-    version = _str('TVDB_VERSION', '1.3.0')
+    version = _str('TVDB_VERSION', '1.3.1')
 
     # --- ordering ---
     # Each show lists its orders to Plex and Plex picks one per show, so
@@ -186,8 +186,11 @@ class Config(object):
     # single-episode refresh gets them either way.
     episode_people = _bool('TVDB_EPISODE_PEOPLE', False)
     # Theme music from Plex's own theme library, which is keyed by the
-    # TheTVDB id. Each show is checked at most once a week.
-    theme_music = _bool('TVDB_THEME_MUSIC', True)
+    # TheTVDB id. Each show is checked at most once a week. Off by default
+    # from 1.3.1: as of December 2026 tvthemes.plexapp.com answers every
+    # outside request with a Cloudflare block page, so the check only ever
+    # finds "no theme". Turn it on if Plex opens the library up again.
+    theme_music = _bool('TVDB_THEME_MUSIC', False)
     theme_base = _str('TVDB_THEME_BASE', 'https://tvthemes.plexapp.com')
     max_cast = _int('TVDB_MAX_CAST', 40)
     cast_image_type = _str('TVDB_CAST_IMAGE_TYPE', 'character')

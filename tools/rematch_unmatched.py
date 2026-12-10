@@ -18,14 +18,25 @@ Standard library only, Python 3.9+.
 
 What it can't fix, and lists instead: a show with nothing matched at all
 (no TheTVDB id on the show or any season, so there's nothing to re-match
-it to), and a show whose seasons point at more than one series. Both need
-Fix Match in Plex.
+it to), a show whose seasons point at more than one series, and a show
+still on another agent's id whose seasons point at a series that doesn't
+look like it. All need Fix Match in Plex.
+
+That last check needs the provider: for a show still on a plex:// id, the
+series its seasons point at is looked up there (--provider, by default
+http://127.0.0.1:8081/tvdb, which inside the container is the provider
+itself) and the show is only re-matched when the series' title and year
+agree with the show's in Plex. 1.2.1 to 1.3.0 could match a season to a
+different series with the same name, such as a remake, and re-matching
+the whole show to it moved the show to that series.
 """
 import argparse
 import json
 import os
+import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -79,6 +90,73 @@ class Plex(object):
                 return out
 
 
+class Provider(object):
+    """The TheTVDB provider, to look a series up before trusting it."""
+
+    def __init__(self, base, timeout=30):
+        self.base = base.rstrip('/')
+        self.timeout = timeout
+
+    def show(self, series_id):
+        """-> (title, year) of a series, or None if the provider can't say."""
+        req = urllib.request.Request(
+            '%s/library/metadata/show-%s' % (self.base, series_id),
+            headers={'Accept': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read() or b'{}')
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        # Something other than the provider on that address (a proxy's
+        # error page, a bare list) is "can't say", not a crash mid-run.
+        container = data.get('MediaContainer') if isinstance(data, dict) \
+            else None
+        items = container.get('Metadata') if isinstance(container, dict) \
+            else None
+        if not isinstance(items, list) or not items or \
+                not isinstance(items[0], dict):
+            return None
+        return items[0].get('title') or '', items[0].get('year')
+
+
+def comparable(text):
+    """A title reduced to letters and digits, in any script."""
+    text = unicodedata.normalize('NFKC', text or '').casefold()
+    return re.sub(r'[\W_]+', '', text)
+
+
+TRAILING_TAG_RE = re.compile(r'\s*\([^()]*\)\s*$')
+
+
+def name_forms(text):
+    """A name as it is and without trailing tags such as "(2026)" or
+    "(US)", which TheTVDB adds to tell same-named shows apart."""
+    text = text or ''
+    forms = {comparable(text)}
+    while TRAILING_TAG_RE.search(text):
+        text = TRAILING_TAG_RE.sub('', text)
+        forms.add(comparable(text))
+    forms.discard('')
+    return forms
+
+
+def looks_like(show, found):
+    """-> '' if the series (title, year) agrees with the show in Plex,
+    else why not."""
+    if found is None:
+        return "the provider couldn't look the series up"
+    title, year = found
+    names = name_forms(show.get('title')) | name_forms(show.get('originalTitle'))
+    if not names & name_forms(title):
+        return 'the series is called "%s"' % title
+    show_year = show.get('year')
+    if not isinstance(show_year, int) or not isinstance(year, int):
+        return 'no year to check against'
+    if abs(show_year - year) > 1:
+        return 'the series is from %d, the show from %d' % (year, show_year)
+    return ''
+
+
 def ours(guid, agent):
     return isinstance(guid, str) and guid.startswith(agent + '://')
 
@@ -115,6 +193,7 @@ class Scan(object):
         self.affected = []       # (library, show, n seasons, n episodes)
         self.not_matched = []    # (library, show): nothing of ours at all
         self.mixed = []          # (library, show, [series ids])
+        self.doubtful = []       # (library, show, series id, reason)
 
 
 def check_show(plex, show, agent, seasons=None):
@@ -129,7 +208,7 @@ def check_show(plex, show, agent, seasons=None):
     return bad_seasons, bad_episodes
 
 
-def scan(plex, agent, names=None, out=sys.stdout):
+def scan(plex, agent, names=None, out=sys.stdout, provider=None):
     """Check every show in the TV libraries on the agent.
 
     Two shapes can be re-matched: a show that is matched but has
@@ -137,6 +216,10 @@ def scan(plex, agent, names=None, out=sys.stdout):
     agent's id (plex://) whose seasons did match - the series id is then
     read from a season. Each gets a 'target' guid: the one it will be
     re-matched to. Shows that can't be are recorded, not dropped.
+
+    The second shape is only re-matched when the provider confirms the
+    series has the show's title and year. Without a provider, or when it
+    disagrees, the show goes on the doubtful list instead.
     """
     result = Scan()
     tv = [d for d in plex.get('/library/sections').get('Directory') or []
@@ -169,7 +252,14 @@ def scan(plex, agent, names=None, out=sys.stdout):
                 if len(ids) > 1:
                     result.mixed.append((lib['title'], show, sorted(ids)))
                     continue
-                target = '%s://show/show-%s' % (agent, ids.pop())
+                series_id = ids.pop()
+                why = looks_like(show, provider.show(series_id)
+                                 if provider else None)
+                if why:
+                    result.doubtful.append((lib['title'], show, series_id,
+                                            why))
+                    continue
+                target = '%s://show/show-%s' % (agent, series_id)
             bad_seasons, bad_episodes = check_show(plex, show, agent, seasons)
             if bad_seasons or bad_episodes or target != show.get('guid'):
                 show = dict(show, target=target)
@@ -178,9 +268,9 @@ def scan(plex, agent, names=None, out=sys.stdout):
     return result
 
 
-def find_affected(plex, agent, names=None, out=sys.stdout):
+def find_affected(plex, agent, names=None, out=sys.stdout, provider=None):
     """-> [(library, show, n seasons, n episodes)] that can be re-matched."""
-    return scan(plex, agent, names, out).affected
+    return scan(plex, agent, names, out, provider).affected
 
 
 def rematch(plex, show, timeout=300):
@@ -233,6 +323,17 @@ def report_nothing_checked(result, agent, names, out):
 
 
 def report_skipped(result, out):
+    if result.doubtful:
+        print('\n%s still on another agent\'s id, whose seasons point at a '
+              "series that doesn't look like the show. Re-matching would "
+              'move the whole show to that series, so this script leaves '
+              'them alone. Use Fix Match in Plex for these, and check their '
+              'seasons are on the right series:'
+              % plural(len(result.doubtful), 'show'), file=out)
+        for lib, show, series_id, why in result.doubtful:
+            print('  [%s] %s (%s): seasons on series %s, but %s'
+                  % (lib, show.get('title'), show.get('year') or 'no year',
+                     series_id, why), file=out)
     if result.not_matched:
         print('\n%s with nothing matched. There is no TheTVDB id on the '
               'show or any of its seasons to re-match to, so this script '
@@ -250,7 +351,7 @@ def report_skipped(result, out):
                   % (lib, show.get('title'), ', '.join(ids)), file=out)
 
 
-def main(argv=None, plex=None, out=None):
+def main(argv=None, plex=None, out=None, provider=None):
     out = out or sys.stdout
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--plex', default='http://127.0.0.1:32400',
@@ -262,6 +363,11 @@ def main(argv=None, plex=None, out=None):
                     help='the provider identifier (default %(default)s)')
     ap.add_argument('--library', action='append',
                     help='only this library (repeatable)')
+    ap.add_argument('--provider',
+                    default=os.environ.get('TVDB_PROVIDER_URL') or
+                    'http://127.0.0.1:8081/tvdb',
+                    help='the provider, to check a series before re-matching '
+                         'a show to it (default %(default)s)')
     ap.add_argument('--apply', action='store_true',
                     help='re-match the shows found (default: list only)')
     ap.add_argument('--pause', type=float, default=2.0,
@@ -274,7 +380,8 @@ def main(argv=None, plex=None, out=None):
 
     plex = plex or Plex(args.plex, args.token)
     try:
-        result = scan(plex, args.agent, args.library, out)
+        result = scan(plex, args.agent, args.library, out,
+                      provider or Provider(args.provider))
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             print('Plex rejected the token (HTTP 401). Check PLEX_TOKEN.',
@@ -297,7 +404,8 @@ def main(argv=None, plex=None, out=None):
 
     where = plural(len(result.checked), 'library', 'libraries')
     report_skipped(result, out)
-    skipped = len(result.not_matched) + len(result.mixed)
+    skipped = len(result.not_matched) + len(result.mixed) + \
+        len(result.doubtful)
 
     if not result.affected:
         if skipped:

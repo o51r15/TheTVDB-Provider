@@ -49,7 +49,7 @@ jobs:
       # QEMU lets the amd64 runner build the arm64 image too (Raspberry Pi,
       # Apple silicon, ARM NAS boxes). The image is pure Python, so the
       # emulated pip install is the only slow part.
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7
         with:
@@ -80,7 +80,7 @@ jobs:
         run: |
           $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { 'dev' }
           Copy-Item windows/dist/tvdb-provider.exe "tvdb-provider-$v-windows.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tvdb-provider-windows
           path: tvdb-provider-*-windows.exe
@@ -97,7 +97,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: tvdb-provider-windows
       - uses: softprops/action-gh-release@v3
