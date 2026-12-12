@@ -1,25 +1,16 @@
-<div align="center">
-
 # tvdb-provider
 
-**A Plex metadata provider for TheTVDB, including its DVD, absolute and other episode orders.**
+A Plex metadata provider for TheTVDB, including its DVD, absolute and other episode orders.
 
-From 3 December 2026, Plex no longer uses TheTVDB. This brings it back as a custom metadata provider (PMS 1.43.0 and later), using your own TheTVDB API key.
+Since 3 December 2026, Plex no longer uses TheTVDB. This brings it back as a custom metadata provider (PMS 1.43.0 and later), using your own TheTVDB API key.
 
-[![GitHub last commit](https://img.shields.io/github/last-commit/o51r15/TheTVDB-Provider)](https://github.com/o51r15/TheTVDB-Provider)
 [![Build](https://img.shields.io/github/actions/workflow/status/o51r15/TheTVDB-Provider/build.yml?label=build)](https://github.com/o51r15/TheTVDB-Provider/actions)
 [![GHCR](https://img.shields.io/badge/ghcr.io-tvdb--provider-blue?logo=docker&logoColor=white)](https://github.com/o51r15/TheTVDB-Provider/pkgs/container/tvdb-provider)
-[![Plex](https://img.shields.io/badge/plex-1.43%2B-e5a00d.svg)](https://www.plex.tv/)
-[![Python](https://img.shields.io/badge/python-3.9%2B-3776ab.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-
-</div>
-
----
 
 ## Why
 
-From 3 December, Plex's built-in TheTVDB agent no longer works, and shows that use it stop getting new episodes. Most libraries won't notice, since aired order is also available from TMDB. DVD and absolute order are different. In Plex they only ever came from TheTVDB, and Plex hasn't said when its TMDB replacement (episode groups) will ship or whether it will cover the same orders. Anime and DVD-order collections are the libraries that lose out.
+Since 3 December, Plex's built-in TheTVDB agent no longer works, and shows that use it have stopped getting new episodes. Most libraries won't notice, since aired order is also available from TMDB. DVD and absolute order are different. In Plex they only ever came from TheTVDB, and Plex hasn't said when its TMDB replacement (episode groups) will ship or whether it will cover the same orders. Anime and DVD-order collections are the libraries that lose out.
 
 TheTVDB's API isn't going away. Plex's licence to it is. With your own key the data is still there, and this provider serves it to Plex.
 
@@ -160,37 +151,11 @@ The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider
 
 ## Upgrading
 
-`docker compose pull && docker compose up -d` gets the newest release. Most releases need nothing else. These ones do:
+`docker compose pull && docker compose up -d` gets the newest release. What changed in each one is in the [release notes](https://github.com/o51r15/TheTVDB-Provider/releases). Most need nothing more than a **Refresh Metadata** on a library to pick up new artwork. These need more:
 
-### 1.3.1
-
-Fixes shows and seasons matched to the wrong series ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)). From 1.2.1, a season whose show still had Plex's own `plex://` id was matched by searching the show's title, and the search ignored the year and fell back to the first result. A remake, an OVA or a reboot with the same name could get the season, so its episodes took that other show's titles and summaries. The repair script then re-matched the whole show to that series. Libraries that came from Plex's own agent, anime especially, are the ones affected.
-
-Now a season is only matched to a series with the show's name, and the year decides between series with the same name. After that, a series whose own name is the title beats one that only has it as a translation, so Firefly isn't held up by a foreign show with the same English title. If that can't be settled, the season is left unmatched rather than guessed. A season whose show Plex knows by an IMDb or TMDB id is now looked up by that id instead of by title. Show matches put exact names first too, so a search for a title no longer takes a more popular show with a similar name. The repair script checks the series against the show's title and year before re-matching a show still on a `plex://` id, and lists it for Fix Match if they don't agree.
-
-Updating doesn't undo a wrong match. For a show that's on the wrong series, use **Fix Match** in Plex and pick the right one. The provider log names every season matched by title (`season match: show … found by searching`), which helps find them.
-
-Season posters now reach Plex. Before, every season showed its show's poster, and TheTVDB's season posters were only listed under **Edit → Poster**. Episode stills are now listed under the episode's **Edit → Poster** as well. Run **Refresh Metadata** on a library to pick up both.
-
-Theme music is now off by default. Plex's theme library at `tvthemes.plexapp.com` blocks outside requests, so the provider was checking every show and finding nothing, and shows lost their theme on the next refresh either way. `TVDB_THEME_MUSIC=true` turns the check back on if Plex opens the library up again.
-
-### 1.3.0
-
-Nothing has to change. To get fanart.tv's artwork, add `FANART_API_KEY=your-key` to your `.env` and recreate the container. If you added the Fanart.tv-Provider to an agent, take it out. Then run **Refresh Metadata** on a library to pick up theme music, logos, square art, fanart.tv art and crew. Directors and writers that used to appear in the cast move to their own headings. Show banners are no longer sent, since Plex never used them.
-
-If a library still has episodes stuck as "Episode 1", "Episode 2" from before 1.2.1, see [Recovering unmatched seasons](#recovering-unmatched-seasons).
-
-### 1.2.1
-
-Fixes seasons that never matched, which left their episodes as "Episode 1", "Episode 2" and so on, typically in a library that used Plex's own agent before. Shows already affected stay that way until they're matched again: see [Recovering unmatched seasons](#recovering-unmatched-seasons).
-
-### 1.2.0
-
-Nothing to change. There's a new setting, `TVDB_CAST_IMAGE_TYPE=person`, for actors' own photos as cast thumbnails in place of TheTVDB's character images. An API key pasted without its dashes now works, and a key TheTVDB refuses gets an error that says what's wrong with it.
-
-### 1.1.1
-
-Nothing to change. Images are now built for ARM as well, and a library set to a show's original language (Japanese for an anime, say) keeps the original episode titles in season lists. If you have a library like that, run Refresh Metadata on it.
+- **1.3.1**: updating doesn't undo a show matched to the wrong series by 1.2.1 to 1.3.0 ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)). Use **Fix Match** in Plex on those. The provider log names every season it matched by title (`season match: show … found by searching`), which helps find them.
+- **1.3.0**: if you added the Fanart.tv-Provider to an agent, take it out and set `FANART_API_KEY` here instead.
+- **1.2.1**: episodes already stuck as "Episode 1", "Episode 2" stay that way until they're matched again. See [Recovering unmatched seasons](#recovering-unmatched-seasons).
 
 ### 1.1.0
 
@@ -208,7 +173,7 @@ The new provider has a new identifier, so Plex treats it as a different agent an
 
 Before 1.2.1, a season could fail to match ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)), and Plex then keeps its episodes as "Episode 1", "Episode 2" with no metadata. Updating the provider doesn't repair them, because a refresh never re-matches. `tools/rematch_unmatched.py` finds every show on the provider's agent with unmatched seasons or episodes and matches it again to the series it already has, which brings its seasons and episodes back.
 
-1. Update to 1.3.1. The script in 1.3.0 could move a show to the wrong series (see [1.3.1](#131)).
+1. Update to 1.3.1. The script in 1.3.0 could move a show to the wrong series (see the [1.3.1 release notes](https://github.com/o51r15/TheTVDB-Provider/releases/tag/v1.3.1)).
 2. **Restart Plex Media Server.** A season that failed this way can leave a stuck "Updating Metadata" task, and while it's stuck Plex won't answer a re-match.
 3. Run the script without `--apply` to see what it would change, then with `--apply` to change it.
 
@@ -270,24 +235,14 @@ TheTVDB is stubbed, so no key is needed. Most of the tests were written for a bu
 - **[Plex Provider API Notes](https://github.com/o51r15/TheTVDB-Provider/wiki/Plex-Provider-API-Notes)**: undocumented behaviour, found the hard way
 - **[Troubleshooting](https://github.com/o51r15/TheTVDB-Provider/wiki/Troubleshooting)**: start here when nothing matches
 
+Outside this repo: Plex's [metadata providers API](https://developer.plex.tv/pms/) (the spec this follows) and its [announcement](https://forums.plex.tv/t/announcement-custom-metadata-providers/934384), the [TheTVDB v4 API](https://github.com/thetvdb/v4-api), and [fanart.tv](https://fanart.tv/) for the optional artwork.
+
 ## Requirements
 
 - **Plex Media Server 1.43.0 or later.** Custom metadata providers don't exist before that
 - **A TheTVDB v4 API key** from [thetvdb.com/api-information](https://www.thetvdb.com/api-information). Keys are issued per project, not per user. A user-supported key also needs each user's subscriber PIN. A licensed key doesn't. If your key requires payment you'll be invoiced, and it expires after 7 days unpaid
 - **Docker** on x86-64 or ARM64 (a Raspberry Pi 4 or 5 works), **Windows 10 or 11** for the exe, or **Python 3.9+** to run from source
 - Plex has to be able to reach the service over the network
-
-## Tech stack
-
-Python 3.9+ (`python:3.15-slim` in the image), Flask, gunicorn, `requests`, an in-process cache, and GitHub Actions publishing to GHCR.
-
-## Links
-
-- [Plex metadata providers API](https://developer.plex.tv/pms/), the spec this follows
-- [Custom metadata providers announcement](https://forums.plex.tv/t/announcement-custom-metadata-providers/934384)
-- [TheTVDB v4 API](https://github.com/thetvdb/v4-api)
-- [fanart.tv](https://fanart.tv/), for the optional artwork and an API key
-- [Issues](https://github.com/o51r15/TheTVDB-Provider/issues)
 
 ## Related projects
 

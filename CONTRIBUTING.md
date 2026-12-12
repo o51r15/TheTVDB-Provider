@@ -15,8 +15,8 @@ curl -s "http://your-server:8081/tvdb/selftest?q=Firefly" | python3 -m json.tool
 curl -s http://your-server:8081/health | python3 -m json.tool
 ```
 
-Neither contains credentials — `/health` reports only whether `TVDB_API_KEY`
-and `TVDB_PIN` are *set* — so both are safe to paste.
+Neither contains credentials (`/health` reports only whether `TVDB_API_KEY`
+and `TVDB_PIN` are *set*), so both are safe to paste.
 
 Include those, your Plex version, and the episode order the show is set to. For a matching
 problem, set `TVDB_LOG_LEVEL=DEBUG` and include the line showing the hint Plex
@@ -72,37 +72,21 @@ know what you're trading:
 - **Season types come from TheTVDB, not from a hardcoded list.** `/orders`
   reads them live. Don't reintroduce a static table.
 
-## Style
-
-Plain Python, standard library where it will do, no new runtime dependencies
-without a reason that's worth stating in the PR.
-
-Docstrings explain *why* a thing is the way it is, especially when it looks
-wrong. Half the non-obvious code here exists because Plex does something
-undocumented, and the comment saying so is the point.
-
-Keep commits focused — one logical change each — and write the subject in the
-imperative: "Fix season poster lookup for absolute order", not "fixed stuff".
-
 ## Pull requests
 
 Open against `main`. CI builds the image and runs the tests on every push.
 
-Say what broke and how you reproduced it. A PR that fixes a real symptom with
-three lines beats a refactor, every time.
+Say what broke and how you reproduced it, and keep each commit to one change.
+A three-line fix for a real symptom is more welcome than a refactor.
 
 ## Scope
 
-This provider does one thing: serve TheTVDB metadata to Plex, with episode
-ordering expressed as the agent. Things that are out of scope:
+This provider serves TheTVDB metadata to Plex, with each show's episode order
+picked in Plex's own menu. fanart.tv artwork is the one other source, because
+Plex only shows art from the primary provider. Out of scope:
 
 - Other metadata sources
 - Anything that writes to your Plex library or touches media files
-- Renaming tools — Plex's scanner can't be influenced by a provider, so this
+- Renaming tools. Plex's scanner can't be influenced by a provider, so this
   can't help there
 - Provider-side authentication, until Plex's API actually supports it
-
-## License
-
-Contributions are accepted under the [MIT License](LICENSE), same as the rest
-of the project.
