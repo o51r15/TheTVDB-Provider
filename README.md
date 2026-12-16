@@ -45,8 +45,9 @@ The menu for each show only lists the orders that have episodes. TheTVDB sometim
 - Optional fanart.tv artwork. With a free fanart.tv API key, fanart.tv's posters, backgrounds, logos, square art and season posters are added to TheTVDB's, and Plex lists them under **Edit → Poster / Background / Logo / Square Art**. TheTVDB's own poster stays the default
 - Anything TheTVDB hasn't translated falls back to English before the original language, so an untranslated anime in a German library comes through in English rather than romaji. A library set to the show's own language gets the original
 - Switching a library over from Plex's built-in TheTVDB agent keeps every show on the same series. Plex passes along the old agent's id and the provider matches on it instead of searching by title. IMDb and TMDB ids from other agents work the same way
+- Each show carries its IMDb, TMDB and TheTVDB ids, as Plex's own TV agent did, so Seerr, Kometa, Tautulli and similar tools can tell which show it is. Each id can be turned off
 - `{tvdb-121361}` in a folder name pins a show that keeps matching wrong. `{imdb-tt…}` and `{tmdb-…}` work too, which helps with Sonarr folders that don't carry a TVDB id
-- Caching in tiers: an hour for most things, a day for episode lists, a week for reference data
+- Caching in tiers: an hour for most things, a day for episode lists, a week for reference data. Optionally kept in a file too, so a restart or an update doesn't start cold
 - When TheTVDB is down or your key fails, Plex gets a 503 rather than an empty answer. Plex trusts an empty answer and quietly switches the library back to its built-in agent
 - A self-test endpoint that walks through login, search, episodes and the mapped output, and tells you which step broke
 - A repair script for seasons that never matched, see [Recovering unmatched seasons](#recovering-unmatched-seasons)
@@ -91,6 +92,8 @@ services:
       - TZ=America/New_York  # your time zone
     env_file:
       - .env
+    # volumes:               # optional, see "Keeping the cache across restarts"
+    #   - ./data:/data
 ```
 
 ### Windows
@@ -146,13 +149,42 @@ Everything is an environment variable. The provider API has no settings page in 
 | `FANART_API_KEY` | | Optional. Adds fanart.tv's posters, backgrounds, logos, square art and season posters. A free key from [fanart.tv](https://fanart.tv/). From 1.3.0 |
 | `FANART_CLIENT_KEY` | | Optional, a fanart.tv VIP member's personal key |
 | `TVDB_MATCH_BY_ID_HINT` | `true` | Use `{tvdb-…}`, `{imdb-…}` and `{tmdb-…}` from folder and file names, and ids passed on from a library's previous agent |
+| `TVDB_GUID_IMDB`, `TVDB_GUID_TMDB`, `TVDB_GUID_TVDB` | `true` | Send the show's IMDb, TMDB and TheTVDB ids to Plex. Set one to `false` to leave it out. From 1.4.0 |
+| `TVDB_CACHE_FILE` | | Optional. Also keep the cache in this file, for example `/data/cache.db`, so a restart or an update doesn't start cold. From 1.4.0 |
+| `TVDB_CACHE_FILE_MAX_MB` | `500` | Size cap for that file. The oldest entries go first |
 
 The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider/wiki/Configuration)** wiki page.
+
+### Outside ids
+
+From 1.4.0 each show tells Plex its IMDb, TMDB and TheTVDB ids, taken from TheTVDB's own links for the series. Plex keeps them with the show, where Seerr, Overseerr forks, Kometa, Tautulli and Trakt tools look for them. Before 1.4.0 a show had none, and Seerr skipped it with "No Guid metadata for this title". Plex only picks the ids up on a **Refresh Metadata** of the show.
+
+Each one can be turned off. With an IMDb or TMDB id present, a tool uses TheTVDB's link to that site rather than looking it up for itself. If TheTVDB has the wrong link for a show, fix it on TheTVDB, or set `TVDB_GUID_TMDB=false` (or `TVDB_GUID_IMDB=false`) to leave that id out everywhere. A show TheTVDB has no link for simply goes without that id.
+
+### Keeping the cache across restarts
+
+The cache is in memory, so every restart or update starts it empty, and the next library refresh asks TheTVDB for everything again. Set `TVDB_CACHE_FILE` to keep it in a file as well:
+
+```yaml
+    volumes:
+      - ./data:/data
+```
+
+```bash
+mkdir data && sudo chown 1000:1000 data   # the container runs as uid 1000
+echo 'TVDB_CACHE_FILE=/data/cache.db' >> .env
+docker compose up -d
+```
+
+Entries keep their age through a restart, so nothing lives longer than its normal TTL. Measured on 15 shows with several episode orders each: the first pass took 22 seconds and 159 calls to TheTVDB, and the same pass after a restart took under a second and none. Entries are compressed; those 15 shows, three of them long anime, came to about 4 MB.
+
+If the file can't be used, the provider says why once in its log and in `/health` under `cache.file`, and carries on with the memory cache. A damaged file is moved aside to `cache.db.bad` and a new one started. On Windows, a plain name like `TVDB_CACHE_FILE=tvdb-cache.db` goes next to the exe.
 
 ## Upgrading
 
 `docker compose pull && docker compose up -d` gets the newest release. What changed in each one is in the [release notes](https://github.com/o51r15/TheTVDB-Provider/releases). Most need nothing more than a **Refresh Metadata** on a library to pick up new artwork. These need more:
 
+- **1.4.0**: shows get their IMDb, TMDB and TheTVDB ids on the next **Refresh Metadata** of each show. Nothing else to do. The cache file is off unless you set `TVDB_CACHE_FILE`.
 - **1.3.1**: updating doesn't undo a show matched to the wrong series by 1.2.1 to 1.3.0 ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)). Use **Fix Match** in Plex on those. The provider log names every season it matched by title (`season match: show … found by searching`), which helps find them.
 - **1.3.0**: if you added the Fanart.tv-Provider to an agent, take it out and set `FANART_API_KEY` here instead.
 - **1.2.1**: episodes already stuck as "Episode 1", "Episode 2" stay that way until they're matched again. See [Recovering unmatched seasons](#recovering-unmatched-seasons).

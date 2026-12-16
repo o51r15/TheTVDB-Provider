@@ -27,6 +27,10 @@ Windows-only settings in `tvdb-provider.env`:
 | `TVDB_LOG_FILE` | `true` | Also log to `tvdb-provider.log`, rolled at 5 MB, three kept |
 | `TVDB_LOG_LEVEL` | `INFO` | Same as Docker |
 
+`TVDB_CACHE_FILE` works here too. A plain name, like
+`TVDB_CACHE_FILE=tvdb-cache.db`, puts the file next to the exe, so the cache
+survives a restart.
+
 It runs while its window is open. Windows Firewall asks on first run:
 allow private networks if Plex is on another machine.
 
