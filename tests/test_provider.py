@@ -2722,6 +2722,19 @@ class StoreTest(unittest.TestCase):
         self.assertIsNone(s.get('tvdb', ('k',), 60))
         self.assertFalse(s.stats()['enabled'])
 
+    @unittest.skipIf(os.name == 'nt' or os.geteuid() == 0,
+                     'folder permissions mean something only for non-root '
+                     'on Linux')
+    def test_read_only_folder_says_what_to_fix(self):
+        folder = os.path.join(self.dir, 'ro')
+        os.mkdir(folder)
+        os.chmod(folder, 0o555)
+        self.addCleanup(os.chmod, folder, 0o755)
+        with self.assertLogs('tvdb_provider.cache_store', 'WARNING'):
+            s = self.store(os.path.join(folder, 'cache.db'))
+        self.assertFalse(s.enabled)
+        self.assertIn('is not writable by uid', s.error)
+
     def test_failure_while_running_turns_it_off(self):
         s = self.store()
         s._conn.close()                     # anything SQLite might throw

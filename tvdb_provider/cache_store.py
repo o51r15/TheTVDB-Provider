@@ -89,6 +89,14 @@ class Store(object):
         folder = os.path.dirname(self.path)
         if folder and not os.path.isdir(folder):
             os.makedirs(folder)
+        # SQLite only says "unable to open database file"; say what to fix.
+        # It needs to write the folder too, for its -wal and -shm files.
+        if not os.access(folder or '.', os.W_OK):
+            who = ('uid %s' % os.getuid()) if hasattr(os, 'getuid') \
+                else 'this user'
+            raise PermissionError('the folder %s is not writable by %s; in '
+                                  'Docker, chown it to 1000:1000 or mount '
+                                  'it read-write' % (folder, who))
         conn = sqlite3.connect(self.path, timeout=5,
                                check_same_thread=False,
                                isolation_level=None)
