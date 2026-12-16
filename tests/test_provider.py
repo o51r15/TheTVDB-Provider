@@ -2412,5 +2412,27 @@ class FanartClientTest(unittest.TestCase):
         self.assertNotIn('k', args[0].rsplit('/', 2)[-2:])
 
 
+class GuidTest(unittest.TestCase):
+    """series_to_show() never set Guid, only the combined guid string.
+
+    Seerr's Plex scanner reads external ids from the Guid array, not from
+    guid, so a show from this provider reported "No Guid metadata for this
+    title" and stayed unavailable there forever, even though it played fine
+    in Plex. #21
+    """
+
+    def test_tvdb_guid_present(self):
+        from tvdb_provider import series
+        self.assertEqual(series.remote_guids(76132), [{'id': 'tvdb://76132'}])
+
+    def test_guid_is_a_string_not_the_raw_id(self):
+        from tvdb_provider import series
+        # 76132 (int) in, not left as an int inside the id - Plex Guid
+        # values are always "scheme://value" strings.
+        guid = series.remote_guids(76132)[0]['id']
+        self.assertIsInstance(guid, str)
+        self.assertEqual(guid, 'tvdb://76132')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

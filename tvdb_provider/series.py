@@ -48,6 +48,19 @@ def episode_key(episode_id, key_order=None):
     return 'ep-%s' % mapping.safe_rating_key(episode_id)
 
 
+# Seerr (and other forks that recognize a custom Plex agent guid, via a
+# regex broader than stock Overseerr's `plex://`-only check) reads external
+# ids from a show's `Guid` array, not from the combined `guid` string above -
+# without it, a show matched here can sit forever as unavailable/processing
+# in those tools even though it is stable in Plex. TheTVDB is always known
+# (it is `series_id` itself), so that's all this sets for now; a second
+# source such as IMDb would need its id validated and cross-checked against
+# how each consumer resolves it, which is outside what this provider alone
+# can verify.
+def remote_guids(series_id):
+    return [{'id': 'tvdb://%s' % series_id}]
+
+
 # Season-type slugs are lowercase letters only (official, dvd, absolute,
 # alternate, regional, altdvd, alttwo, default), which is what lets an
 # ordered key be told apart from a plain one.
@@ -356,6 +369,7 @@ def series_to_show(series, identifier, extended=None, translations=None,
         'ratingKey': rating_key,
         'key': '/library/metadata/%s' % rating_key,
         'guid': '%s://show/%s' % (identifier, rating_key),
+        'Guid': remote_guids(series_id),
         'type': 'show',
         'title': title,
     }
