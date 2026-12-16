@@ -7,6 +7,7 @@ this provider or in the ThePornDB one it is modelled on. Run directly:
 """
 import importlib
 import io
+import json
 import os
 import sys
 import time
@@ -93,14 +94,16 @@ class ConfigTest(unittest.TestCase):
 
     def test_cache_file_is_off_unless_set(self):
         cfg = reload_config(TVDB_CACHE_FILE=None,
-                            TVDB_CACHE_FILE_MAX_ENTRIES=None).config
+                            TVDB_CACHE_FILE_MAX_MB=None).config
         self.assertEqual(cfg.cache_file, '')
-        self.assertEqual(cfg.cache_file_max_entries, 50000)
+        self.assertEqual(cfg.cache_file_max_mb, 500)
         cfg = reload_config(TVDB_CACHE_FILE='  /data/cache.db  ',
-                            TVDB_CACHE_FILE_MAX_ENTRIES='nope').config
+                            TVDB_CACHE_FILE_MAX_MB='nope').config
         self.assertEqual(cfg.cache_file, '/data/cache.db')
-        self.assertEqual(cfg.cache_file_max_entries, 50000)
-        reload_config(TVDB_CACHE_FILE=None, TVDB_CACHE_FILE_MAX_ENTRIES=None)
+        self.assertEqual(cfg.cache_file_max_mb, 500)
+        cfg = reload_config(TVDB_CACHE_FILE_MAX_MB='0').config
+        self.assertEqual(cfg.cache_file_max_mb, 1)
+        reload_config(TVDB_CACHE_FILE=None, TVDB_CACHE_FILE_MAX_MB=None)
 
 
 
@@ -2639,14 +2642,42 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(s.skipped, 1)
         self.assertTrue(s.enabled)
 
-    def test_row_cap_drops_oldest(self):
-        s = self.store(max_entries=10)
-        with mock.patch.object(self.mod, 'TRIM_EVERY', 5):
-            for n in range(30):
-                s.put('tvdb', ('k', n), n, stored_at=1000000000 + n)
-        self.assertLessEqual(s.rows(), 10)
-        self.assertIsNotNone(s.get('tvdb', ('k', 29), 10 ** 10))
+    @staticmethod
+    def noise(n, size=20000):
+        """Values that don't compress away, so sizes mean something."""
+        import random
+        rnd = random.Random(n)
+        return ''.join(rnd.choice('abcdefghijklmnop') for _ in range(size))
+
+    def test_size_cap_drops_oldest_and_gives_space_back(self):
+        s = self.store(max_bytes=200000)
+        for n in range(40):                 # ~12 KB each compressed
+            s.put('tvdb', ('k', n), self.noise(n),
+                  stored_at=1000000000 + n)
+        stored = s._stored_bytes()
+        self.assertLessEqual(stored, 200000)
+        self.assertIsNotNone(s.get('tvdb', ('k', 39), 10 ** 10))
         self.assertIsNone(s.get('tvdb', ('k', 0), 10 ** 10))
+        s._conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        # The file itself stays near the cap, not at its peak (~480 KB).
+        self.assertLess(os.path.getsize(self.path), 330000)
+
+    def test_entries_are_compressed(self):
+        s = self.store()
+        value = {'episodes': [{'id': n, 'name': 'Episode %d' % n,
+                               'overview': 'Same words again. ' * 10}
+                              for n in range(500)]}
+        s.put('tvdb', ('k',), value)
+        plain = len(json.dumps(value))
+        packed = s._stored_bytes()
+        self.assertLess(packed * 10, plain)
+        self.assertEqual(s.get('tvdb', ('k',), 60)[1], value)
+
+    def test_plain_text_entries_from_format_1_are_not_misread(self):
+        s = self.store()
+        s.put('tvdb', ('k',), 1)
+        s._conn.execute("UPDATE entries SET value=?", ('{"plain": 1}',))
+        self.assertIsNone(s.get('tvdb', ('k',), 60))
 
     def test_startup_drops_what_no_ttl_could_use(self):
         s = self.store()
@@ -2659,9 +2690,15 @@ class StoreTest(unittest.TestCase):
     def test_other_format_version_starts_over(self):
         s = self.store()
         s.put('tvdb', ('k',), 1)
-        s._conn.execute("UPDATE meta SET value='0' WHERE name='format'")
+        s._conn.execute("UPDATE meta SET value='1' WHERE name='format'")
         s.close()
-        self.assertEqual(self.store().rows(), 0)
+        again = self.store()
+        self.assertTrue(again.enabled)
+        self.assertEqual(again.rows(), 0)
+        again.put('tvdb', ('k',), 2)
+        self.assertEqual(again.get('tvdb', ('k',), 60)[1], 2)
+        self.assertEqual(again._conn.execute('PRAGMA auto_vacuum')
+                         .fetchone()[0], 2)          # incremental
 
     def test_damaged_file_is_set_aside(self):
         with open(self.path, 'wb') as fh:
@@ -2757,7 +2794,7 @@ class CacheFileTest(StoreTest.__base__):
         from tvdb_provider import cache_store, fanart
         self.assertEqual((tvdb._cache.namespace, fanart._cache.namespace),
                          ('tvdb', 'fanart'))
-        cfg = mock.Mock(cache_file=self.path, cache_file_max_entries=100,
+        cfg = mock.Mock(cache_file=self.path, cache_file_max_mb=3,
                         cache_ttl=1, static_cache_ttl=2, episode_cache_ttl=3,
                         negative_cache_ttl=4, fanart_cache_ttl=5)
         with mock.patch.dict(cache_store._shared, clear=True):
@@ -2765,6 +2802,7 @@ class CacheFileTest(StoreTest.__base__):
             self.stores.append(first)
             self.assertIs(cache_store.shared(cfg), first)
             self.assertEqual(first.max_age, 5)
+            self.assertEqual(first.max_bytes, 3 * 1024 * 1024)
 
     def test_entry_survives_a_restart(self):
         c = self.cache(self.store())

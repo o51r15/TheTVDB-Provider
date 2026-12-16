@@ -128,9 +128,11 @@ class Config(object):
     cache_max_entries = _int('TVDB_CACHE_MAX_ENTRIES', 2000)
     # Optional: also keep the cache in this SQLite file, so a restart or an
     # update doesn't start cold. Empty (the default) keeps it in memory
-    # only, exactly as before. Same TTLs either way.
+    # only, exactly as before. Same TTLs either way. Capped by size, oldest
+    # dropped first (entries are compressed; one long anime's episode
+    # lists are about 1 MB of it).
     cache_file = _str('TVDB_CACHE_FILE', '').strip()
-    cache_file_max_entries = _int('TVDB_CACHE_FILE_MAX_ENTRIES', 50000)
+    cache_file_max_mb = max(1, _int('TVDB_CACHE_FILE_MAX_MB', 500))
     # A v4 token is long-lived, but re-login on 401 is what actually keeps
     # the provider up; this only forces a refresh before that happens.
     token_ttl = _int('TVDB_TOKEN_TTL', 2592000)
