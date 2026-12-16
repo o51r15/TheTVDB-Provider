@@ -83,7 +83,7 @@ To update: `docker compose pull && docker compose up -d`. If you're coming from 
 ```yaml
 services:
   tvdb-provider:
-    image: ghcr.io/o51r15/tvdb-provider:latest   # or pin a version, e.g. :1.3.1
+    image: ghcr.io/o51r15/tvdb-provider:latest   # or pin a version, e.g. :1.3.2
     container_name: tvdb-provider
     restart: unless-stopped
     ports:
@@ -149,15 +149,15 @@ Everything is an environment variable. The provider API has no settings page in 
 | `FANART_API_KEY` | | Optional. Adds fanart.tv's posters, backgrounds, logos, square art and season posters. A free key from [fanart.tv](https://fanart.tv/). From 1.3.0 |
 | `FANART_CLIENT_KEY` | | Optional, a fanart.tv VIP member's personal key |
 | `TVDB_MATCH_BY_ID_HINT` | `true` | Use `{tvdb-…}`, `{imdb-…}` and `{tmdb-…}` from folder and file names, and ids passed on from a library's previous agent |
-| `TVDB_GUID_IMDB`, `TVDB_GUID_TMDB`, `TVDB_GUID_TVDB` | `true` | Send the show's IMDb, TMDB and TheTVDB ids to Plex. Set one to `false` to leave it out. From 1.4.0 |
-| `TVDB_CACHE_FILE` | | Optional. Also keep the cache in this file, for example `/data/cache.db`, so a restart or an update doesn't start cold. From 1.4.0 |
+| `TVDB_GUID_IMDB`, `TVDB_GUID_TMDB`, `TVDB_GUID_TVDB` | `true` | Send the show's IMDb, TMDB and TheTVDB ids to Plex. Set one to `false` to leave it out. From 1.3.2 |
+| `TVDB_CACHE_FILE` | | Optional. Also keep the cache in this file, for example `/data/cache.db`, so a restart or an update doesn't start cold. From 1.3.2 |
 | `TVDB_CACHE_FILE_MAX_MB` | `500` | Size cap for that file. The oldest entries go first |
 
 The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider/wiki/Configuration)** wiki page.
 
 ### Outside ids
 
-From 1.4.0 each show tells Plex its IMDb, TMDB and TheTVDB ids, taken from TheTVDB's own links for the series. Plex keeps them with the show, where Seerr, Overseerr forks, Kometa, Tautulli and Trakt tools look for them. Before 1.4.0 a show had none, and Seerr skipped it with "No Guid metadata for this title". Plex only picks the ids up on a **Refresh Metadata** of the show.
+From 1.3.2 each show tells Plex its IMDb, TMDB and TheTVDB ids, taken from TheTVDB's own links for the series. Plex keeps them with the show, where Seerr, Overseerr forks, Kometa, Tautulli and Trakt tools look for them. Before 1.3.2 a show had none, and Seerr skipped it with "No Guid metadata for this title". Plex only picks the ids up on a **Refresh Metadata** of the show.
 
 Each one can be turned off. With an IMDb or TMDB id present, a tool uses TheTVDB's link to that site rather than looking it up for itself. If TheTVDB has the wrong link for a show, fix it on TheTVDB, or set `TVDB_GUID_TMDB=false` (or `TVDB_GUID_IMDB=false`) to leave that id out everywhere. A show TheTVDB has no link for simply goes without that id.
 
@@ -184,7 +184,7 @@ If the file can't be used, the provider says why once in its log and in `/health
 
 `docker compose pull && docker compose up -d` gets the newest release. What changed in each one is in the [release notes](https://github.com/o51r15/TheTVDB-Provider/releases). Most need nothing more than a **Refresh Metadata** on a library to pick up new artwork. These need more:
 
-- **1.4.0**: shows get their IMDb, TMDB and TheTVDB ids on the next **Refresh Metadata** of each show. Nothing else to do. The cache file is off unless you set `TVDB_CACHE_FILE`.
+- **1.3.2**: shows get their IMDb, TMDB and TheTVDB ids on the next **Refresh Metadata** of each show. Nothing else to do. The cache file is off unless you set `TVDB_CACHE_FILE`.
 - **1.3.1**: updating doesn't undo a show matched to the wrong series by 1.2.1 to 1.3.0 ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)). Use **Fix Match** in Plex on those. The provider log names every season it matched by title (`season match: show … found by searching`), which helps find them.
 - **1.3.0**: if you added the Fanart.tv-Provider to an agent, take it out and set `FANART_API_KEY` here instead.
 - **1.2.1**: episodes already stuck as "Episode 1", "Episode 2" stay that way until they're matched again. See [Recovering unmatched seasons](#recovering-unmatched-seasons).
