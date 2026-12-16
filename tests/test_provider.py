@@ -1252,17 +1252,59 @@ class EpisodeOrderTest(unittest.TestCase):
         self.assertNotIn('tvdbAbsolute',
                          [t['id'] for t in show['SeasonType']])
 
+    REMOTE_IDS = [{'id': 'tt0303461', 'type': 2, 'sourceName': 'IMDB'},
+                  {'id': '61037', 'type': 10, 'sourceName': 'TheMovieDB.com'},
+                  {'id': '1437', 'type': 12, 'sourceName': 'TheMovieDB.com'}]
+    ALL_IDS = [{'id': 'imdb://tt0303461'}, {'id': 'tmdb://1437'},
+               {'id': 'tvdb://78874'}]
+
+    def match_guids(self, body):
+        response = self.client.post('/tvdb/library/metadata/matches',
+                                    json=dict({'type': 2}, **body))
+        self.assertEqual(response.status_code, 200)
+        return [m.get('Guid') for m in
+                response.get_json()['MediaContainer'].get('Metadata', [])]
+
     def test_show_carries_its_tvdb_guid(self):
         # Seerr reads ids from Guid only, so check what Plex really gets
         # on both the metadata and the match answers. #21
         show = self.get('/library/metadata/show-78874')[0]
         self.assertEqual(show['Guid'], [{'id': 'tvdb://78874'}])
-        response = self.client.post('/tvdb/library/metadata/matches',
-                                    json={'type': 2, 'guid': 'tvdb://78874'})
-        self.assertEqual(response.status_code, 200)
-        found = response.get_json()['MediaContainer']['Metadata']
-        self.assertEqual([m['Guid'] for m in found],
+        self.assertEqual(self.match_guids({'guid': 'tvdb://78874'}),
                          [[{'id': 'tvdb://78874'}]])
+
+    def test_show_carries_imdb_and_tmdb_from_the_extended_record(self):
+        with mock.patch.dict(self.SERIES, {'remoteIds': self.REMOTE_IDS}):
+            show = self.get('/library/metadata/show-78874')[0]
+            self.assertEqual(show['Guid'], self.ALL_IDS)
+            self.assertEqual(self.match_guids({'guid': 'tvdb://78874'}),
+                             [self.ALL_IDS])
+
+    def test_title_match_results_carry_the_ids_too(self):
+        # These answered with no Guid at all before.
+        row = {'tvdb_id': '78874', 'name': 'Firefly', 'year': '2002',
+               'remote_ids': self.REMOTE_IDS}
+        with mock.patch.object(tvdb, 'search', lambda *a, **k: [row]):
+            self.assertEqual(
+                self.match_guids({'title': 'Firefly', 'year': 2002}),
+                [self.ALL_IDS])
+
+    def test_base_record_only_gives_tvdb_only(self):
+        # The extended call failed; the base record has no remoteIds.
+        base = dict(self.SERIES, remoteIds=None)
+        with mock.patch.object(tvdb, 'series_extended',
+                               lambda sid, short=False: None), \
+                mock.patch.object(tvdb, 'series', lambda sid: base):
+            show = self.get('/library/metadata/show-78874')[0]
+        self.assertEqual(show['Guid'], [{'id': 'tvdb://78874'}])
+
+    def test_all_switches_off_sends_no_guid_list(self):
+        from tvdb_provider import series
+        with mock.patch.dict(self.SERIES, {'remoteIds': self.REMOTE_IDS}), \
+                mock.patch.multiple(series.config, guid_imdb=False,
+                                    guid_tmdb=False, guid_tvdb=False):
+            show = self.get('/library/metadata/show-78874')[0]
+        self.assertNotIn('Guid', show)
 
     def order_ids(self, series_id):
         show = self.get('/library/metadata/show-%s' % series_id)[0]
@@ -2433,17 +2475,89 @@ class GuidTest(unittest.TestCase):
     in Plex. #21
     """
 
-    def test_tvdb_guid_present(self):
+    # Firefly's remoteIds as TheTVDB returned them on 2026-12-15.
+    FIREFLY = {'remoteIds': [
+        {'id': '10.5240/156F-4BD8-212D-892F-3F5B-4', 'type': 13,
+         'sourceName': 'EIDR'},
+        {'id': 'tt0303461', 'type': 2, 'sourceName': 'IMDB'},
+        {'id': 'firefly/', 'type': 7, 'sourceName': 'Reddit'},
+        {'id': '1437', 'type': 12, 'sourceName': 'TheMovieDB.com'},
+        {'id': '180', 'type': 19, 'sourceName': 'TV Maze'},
+    ]}
+
+    def guids(self, series_id, record=None, **settings):
         from tvdb_provider import series
-        self.assertEqual(series.remote_guids(76132), [{'id': 'tvdb://76132'}])
+        settings = dict({'guid_imdb': True, 'guid_tmdb': True,
+                         'guid_tvdb': True}, **settings)
+        with mock.patch.multiple(series.config, **settings):
+            return [g['id'] for g in series.remote_guids(series_id, record)]
+
+    def test_tvdb_guid_present(self):
+        self.assertEqual(self.guids(76132), ['tvdb://76132'])
 
     def test_guid_is_a_string_not_the_raw_id(self):
-        from tvdb_provider import series
-        # 76132 (int) in, not left as an int inside the id - Plex Guid
-        # values are always "scheme://value" strings.
-        guid = series.remote_guids(76132)[0]['id']
+        # 76132 (int) in, a "scheme://value" string out.
+        guid = self.guids(76132)[0]
         self.assertIsInstance(guid, str)
         self.assertEqual(guid, 'tvdb://76132')
+
+    def test_imdb_and_tmdb_from_the_extended_record(self):
+        self.assertEqual(self.guids(78874, self.FIREFLY),
+                         ['imdb://tt0303461', 'tmdb://1437', 'tvdb://78874'])
+
+    def test_search_row_spelling_works_too(self):
+        row = {'remote_ids': self.FIREFLY['remoteIds']}
+        self.assertEqual(self.guids(78874, row),
+                         ['imdb://tt0303461', 'tmdb://1437', 'tvdb://78874'])
+
+    def test_tmdb_movie_id_is_never_used(self):
+        # Type 10 is also named "TheMovieDB.com", but it is a movie id.
+        record = {'remoteIds': [
+            {'id': '61037', 'type': 10, 'sourceName': 'TheMovieDB.com'}]}
+        self.assertEqual(self.guids(78874, record), ['tvdb://78874'])
+
+    def test_imdb_person_and_company_ids_are_never_used(self):
+        record = {'remoteIds': [
+            {'id': 'nm0000123', 'type': 16, 'sourceName': 'IMDB'},
+            {'id': 'co0012345', 'type': 17, 'sourceName': 'IMDB'}]}
+        self.assertEqual(self.guids(78874, record), ['tvdb://78874'])
+
+    def test_malformed_ids_are_dropped(self):
+        record = {'remoteIds': [
+            {'id': 'https://www.imdb.com/title/tt0303461/', 'type': 2},
+            {'id': '1437a', 'type': 12}]}
+        self.assertEqual(self.guids(78874, record), ['tvdb://78874'])
+
+    def test_two_different_ids_for_one_source_are_left_out(self):
+        record = {'remoteIds': [
+            {'id': 'tt0303461', 'type': 2}, {'id': 'tt9999999', 'type': 2},
+            {'id': '1437', 'type': 12}, {'id': ' 1437 ', 'type': 12}]}
+        # IMDb disagrees with itself, so it goes; TMDB repeats one id.
+        self.assertEqual(self.guids(78874, record),
+                         ['tmdb://1437', 'tvdb://78874'])
+
+    def test_base_record_without_remote_ids_gives_tvdb_only(self):
+        self.assertEqual(self.guids(78874, {'id': 78874, 'name': 'Firefly'}),
+                         ['tvdb://78874'])
+
+    def test_each_source_can_be_turned_off(self):
+        self.assertEqual(self.guids(78874, self.FIREFLY, guid_imdb=False),
+                         ['tmdb://1437', 'tvdb://78874'])
+        self.assertEqual(self.guids(78874, self.FIREFLY, guid_tmdb=False),
+                         ['imdb://tt0303461', 'tvdb://78874'])
+        self.assertEqual(self.guids(78874, self.FIREFLY, guid_tvdb=False),
+                         ['imdb://tt0303461', 'tmdb://1437'])
+        self.assertEqual(self.guids(78874, self.FIREFLY, guid_imdb=False,
+                                    guid_tmdb=False, guid_tvdb=False), [])
+
+    def test_settings_default_on(self):
+        config = reload_config(TVDB_GUID_IMDB=None, TVDB_GUID_TMDB=None,
+                               TVDB_GUID_TVDB=None).config
+        self.assertTrue(config.guid_imdb and config.guid_tmdb
+                        and config.guid_tvdb)
+        config = reload_config(TVDB_GUID_TMDB='false').config
+        self.assertFalse(config.guid_tmdb)
+        self.assertTrue(config.guid_imdb and config.guid_tvdb)
 
 
 if __name__ == '__main__':

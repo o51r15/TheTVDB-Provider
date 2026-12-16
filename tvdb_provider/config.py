@@ -197,6 +197,12 @@ class Config(object):
     collections_from_networks = _bool('TVDB_COLLECTIONS_FROM_NETWORKS', False)
     collections_from_genres = _bool('TVDB_COLLECTIONS_FROM_GENRES', False)
     artwork_language_filter = _bool('TVDB_ARTWORK_LANGUAGE_FILTER', True)
+    # Outside ids in each show's Guid list, which Seerr, Kometa, Tautulli
+    # and the like read. All on, as Plex's own TV agent sent them; each can
+    # be turned off on its own.
+    guid_imdb = _bool('TVDB_GUID_IMDB', True)
+    guid_tmdb = _bool('TVDB_GUID_TMDB', True)
+    guid_tvdb = _bool('TVDB_GUID_TVDB', True)
 
     # --- service ---
     log_level = _str('TVDB_LOG_LEVEL', 'INFO')

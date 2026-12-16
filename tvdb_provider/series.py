@@ -48,17 +48,47 @@ def episode_key(episode_id, key_order=None):
     return 'ep-%s' % mapping.safe_rating_key(episode_id)
 
 
-# Seerr (and other forks that recognize a custom Plex agent guid, via a
-# regex broader than stock Overseerr's `plex://`-only check) reads external
-# ids from a show's `Guid` array, not from the combined `guid` string above -
-# without it, a show matched here can sit forever as unavailable/processing
-# in those tools even though it is stable in Plex. TheTVDB is always known
-# (it is `series_id` itself), so that's all this sets for now; a second
-# source such as IMDb would need its id validated and cross-checked against
-# how each consumer resolves it, which is outside what this provider alone
-# can verify.
-def remote_guids(series_id):
-    return [{'id': 'tvdb://%s' % series_id}]
+# Outside ids for a show's Guid list. Seerr reads ids only from this list,
+# never from the combined guid string, and Kometa, Tautulli and the like
+# read it too. #21
+#
+# TheTVDB's remoteIds are picked by their numeric type, never by
+# sourceName: four types are all called "TheMovieDB.com" (10 movie, 12 TV,
+# 15 person, 28 collection), and a type 10 id would point Seerr at a film.
+# IMDb titles are type 2 (16 and 17 are people and companies).
+_GUID_SOURCES = (
+    # (scheme, TheTVDB type, valid id, setting)
+    ('imdb', 2, re.compile(r'^tt\d+$'), 'guid_imdb'),
+    ('tmdb', 12, re.compile(r'^\d+$'), 'guid_tmdb'),
+)
+
+
+def remote_guids(series_id, record=None):
+    """[{'id': 'imdb://tt...'}, {'id': 'tmdb://...'}, {'id': 'tvdb://...'}]
+
+    `record` is the extended series record (remoteIds) or a search row
+    (remote_ids); the base record carries neither, so it gives TheTVDB's
+    own id only. A source listed twice with different ids is left out
+    rather than guessed.
+    """
+    rows = []
+    if isinstance(record, dict):
+        rows = record.get('remoteIds') or record.get('remote_ids') or []
+    out = []
+    for scheme, kind, valid, setting in _GUID_SOURCES:
+        if not getattr(config, setting):
+            continue
+        found = set()
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get('type') == kind:
+                value = mapping.text_of(row.get('id')).strip()
+                if valid.match(value):
+                    found.add(value)
+        if len(found) == 1:
+            out.append({'id': '%s://%s' % (scheme, found.pop())})
+    if config.guid_tvdb and series_id:
+        out.append({'id': 'tvdb://%s' % series_id})
+    return out
 
 
 # Season-type slugs are lowercase letters only (official, dvd, absolute,
@@ -369,10 +399,14 @@ def series_to_show(series, identifier, extended=None, translations=None,
         'ratingKey': rating_key,
         'key': '/library/metadata/%s' % rating_key,
         'guid': '%s://show/%s' % (identifier, rating_key),
-        'Guid': remote_guids(series_id),
         'type': 'show',
         'title': title,
     }
+    # The extended record carries remoteIds; the base one doesn't, so a
+    # show served from it gets TheTVDB's own id only.
+    guids = remote_guids(series_id, record)
+    if guids:
+        item['Guid'] = guids
 
     overview = mapping.translated(record, translations, 'overview')
     if overview:
@@ -995,6 +1029,9 @@ def make_tv_provider(name, identifier, title):
                                              mapping.text_of(row.get('name'))),
                 'score': max(1, 100 - idx * 2),
             }
+            guids = remote_guids(series_id, row)
+            if guids:
+                item['Guid'] = guids
             year_value = mapping.text_of(row.get('year'))
             if year_value.isdigit():
                 item['year'] = int(year_value)
