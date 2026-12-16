@@ -110,7 +110,7 @@ TVDB_API_KEY=... python3 wsgi.py            # dev
 gunicorn --bind 0.0.0.0:8081 --workers 1 --threads 8 wsgi:app
 ```
 
-Run one worker. The cache lives in process memory, so a second worker means a second cache, double the calls to TheTVDB, and a `/health` that reports whichever worker answered. Threads handle the concurrency fine.
+Run one worker. The cache lives in process memory, so a second worker means a second cache, double the calls to TheTVDB, and a `/health` that reports whichever worker answered. Threads handle the concurrency fine. The optional cache file doesn't change this: it sits behind the memory cache and is only meant for one process.
 
 ## Plex setup
 
@@ -151,7 +151,7 @@ Everything is an environment variable. The provider API has no settings page in 
 | `TVDB_MATCH_BY_ID_HINT` | `true` | Use `{tvdb-…}`, `{imdb-…}` and `{tmdb-…}` from folder and file names, and ids passed on from a library's previous agent |
 | `TVDB_GUID_IMDB`, `TVDB_GUID_TMDB`, `TVDB_GUID_TVDB` | `true` | Send the show's IMDb, TMDB and TheTVDB ids to Plex. Set one to `false` to leave it out. From 1.3.2 |
 | `TVDB_CACHE_FILE` | | Optional. Also keep the cache in this file, for example `/data/cache.db`, so a restart or an update doesn't start cold. From 1.3.2 |
-| `TVDB_CACHE_FILE_MAX_MB` | `500` | Size cap for that file. The oldest entries go first |
+| `TVDB_CACHE_FILE_MAX_MB` | `500` | Size cap for that file. The oldest entries go first. From 1.3.2 |
 
 The rest are on the **[Configuration](https://github.com/o51r15/TheTVDB-Provider/wiki/Configuration)** wiki page.
 
@@ -184,7 +184,7 @@ If the file can't be used, the provider says why once in its log and in `/health
 
 `docker compose pull && docker compose up -d` gets the newest release. What changed in each one is in the [release notes](https://github.com/o51r15/TheTVDB-Provider/releases). Most need nothing more than a **Refresh Metadata** on a library to pick up new artwork. These need more:
 
-- **1.3.2**: shows get their IMDb, TMDB and TheTVDB ids on the next **Refresh Metadata** of each show. Nothing else to do. The cache file is off unless you set `TVDB_CACHE_FILE`.
+- **1.3.2**: run **Refresh Metadata** on your TV libraries so shows get their IMDb, TMDB and TheTVDB ids. Refreshing a library covers its shows; refreshing only episodes doesn't. The cache file is off unless you set `TVDB_CACHE_FILE`, see [Keeping the cache across restarts](#keeping-the-cache-across-restarts).
 - **1.3.1**: updating doesn't undo a show matched to the wrong series by 1.2.1 to 1.3.0 ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)). Use **Fix Match** in Plex on those. The provider log names every season it matched by title (`season match: show … found by searching`), which helps find them.
 - **1.3.0**: if you added the Fanart.tv-Provider to an agent, take it out and set `FANART_API_KEY` here instead.
 - **1.2.1**: episodes already stuck as "Episode 1", "Episode 2" stay that way until they're matched again. See [Recovering unmatched seasons](#recovering-unmatched-seasons).
@@ -205,7 +205,7 @@ The new provider has a new identifier, so Plex treats it as a different agent an
 
 Before 1.2.1, a season could fail to match ([#16](https://github.com/o51r15/TheTVDB-Provider/issues/16)), and Plex then keeps its episodes as "Episode 1", "Episode 2" with no metadata. Updating the provider doesn't repair them, because a refresh never re-matches. `tools/rematch_unmatched.py` finds every show on the provider's agent with unmatched seasons or episodes and matches it again to the series it already has, which brings its seasons and episodes back.
 
-1. Update to 1.3.1. The script in 1.3.0 could move a show to the wrong series (see the [1.3.1 release notes](https://github.com/o51r15/TheTVDB-Provider/releases/tag/v1.3.1)).
+1. Update to 1.3.1 or later. The script in 1.3.0 could move a show to the wrong series (see the [1.3.1 release notes](https://github.com/o51r15/TheTVDB-Provider/releases/tag/v1.3.1)).
 2. **Restart Plex Media Server.** A season that failed this way can leave a stuck "Updating Metadata" task, and while it's stuck Plex won't answer a re-match.
 3. Run the script without `--apply` to see what it would change, then with `--apply` to change it.
 
@@ -245,9 +245,9 @@ Some of how Plex talks to providers isn't documented, and I found most of it by 
 |---|---|---|
 | `ghcr.io/o51r15/tvdb-provider:dev` | On every push to `main` | Yes, follows the latest commit |
 | `ghcr.io/o51r15/tvdb-provider:latest` | On tagged releases | Yes, follows the newest release |
-| `ghcr.io/o51r15/tvdb-provider:1.3.1` | For that release | No. Pin to this |
+| `ghcr.io/o51r15/tvdb-provider:1.3.2` | For that release | No. Pin to this |
 
-Image tags have no `v` in front, even though git tags do: `git tag v1.3.1` builds `:1.3.1`. `:dev` is where changes land first and can break.
+Image tags have no `v` in front, even though git tags do: `git tag v1.3.2` builds `:1.3.2`. `:dev` is where changes land first and can break.
 
 Every tag is built for `linux/amd64` and `linux/arm64` (from 1.1.1 on), so the same image name works on an x86 server, a Raspberry Pi 4 or 5, an Apple silicon Mac, or an ARM NAS. Docker picks the right one.
 
@@ -257,7 +257,7 @@ Every tag is built for `linux/amd64` and `linux/arm64` (from 1.1.1 on), so the s
 python3 tests/test_provider.py
 ```
 
-TheTVDB is stubbed, so no key is needed. Most of the tests were written for a bug that actually happened: the config fallbacks, the many names Plex uses for the same hint, id hints and GUIDs from other agents, artwork language ranking, fanart.tv art and what happens when fanart.tv is down, the cache, and how episode orders are listed, requested and carried in keys. The language and country tests check every code in the lookup tables against TheTVDB's own list, so a wrong code fails the build.
+TheTVDB is stubbed, so no key is needed. Most of the tests were written for a bug that actually happened: the config fallbacks, the many names Plex uses for the same hint, id hints and GUIDs from other agents, artwork language ranking, fanart.tv art and what happens when fanart.tv is down, the outside ids sent with each show, the cache and the optional cache file (a restart, a damaged file, a folder it can't write to), and how episode orders are listed, requested and carried in keys. The language and country tests check every code in the lookup tables against TheTVDB's own list, so a wrong code fails the build.
 
 ## Documentation
 
