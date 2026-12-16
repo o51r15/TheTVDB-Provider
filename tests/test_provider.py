@@ -1252,6 +1252,18 @@ class EpisodeOrderTest(unittest.TestCase):
         self.assertNotIn('tvdbAbsolute',
                          [t['id'] for t in show['SeasonType']])
 
+    def test_show_carries_its_tvdb_guid(self):
+        # Seerr reads ids from Guid only, so check what Plex really gets
+        # on both the metadata and the match answers. #21
+        show = self.get('/library/metadata/show-78874')[0]
+        self.assertEqual(show['Guid'], [{'id': 'tvdb://78874'}])
+        response = self.client.post('/tvdb/library/metadata/matches',
+                                    json={'type': 2, 'guid': 'tvdb://78874'})
+        self.assertEqual(response.status_code, 200)
+        found = response.get_json()['MediaContainer']['Metadata']
+        self.assertEqual([m['Guid'] for m in found],
+                         [[{'id': 'tvdb://78874'}]])
+
     def order_ids(self, series_id):
         show = self.get('/library/metadata/show-%s' % series_id)[0]
         return [t['id'] for t in show.get('SeasonType', [])]
