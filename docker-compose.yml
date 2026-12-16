@@ -14,3 +14,9 @@ services:
       - TZ=America/New_York
     env_file:
       - .env
+    # Optional: keep the cache across restarts and updates. Uncomment both,
+    # then set TVDB_CACHE_FILE=/data/cache.db in .env. The container runs
+    # as uid 1000, so the folder must be writable by it:
+    #   mkdir data && sudo chown 1000:1000 data
+    # volumes:
+    #   - ./data:/data

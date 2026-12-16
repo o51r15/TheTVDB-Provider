@@ -22,8 +22,12 @@ NEGATIVE = object()      # cached knowledge that upstream has nothing
 
 
 class Cache(object):
-    def __init__(self, max_entries=2000):
+    def __init__(self, max_entries=2000, store=None, namespace='tvdb'):
         self.max_entries = max_entries
+        # Optional cache_store.Store behind this one (TVDB_CACHE_FILE).
+        # Memory stays in front; the file only answers a memory miss.
+        self.store = store
+        self.namespace = namespace
         self._data = {}
         self._order = []
         self._lock = threading.Lock()
@@ -42,33 +46,54 @@ class Cache(object):
         """-> value, NEGATIVE, or MISSING."""
         with self._lock:
             entry = self._data.get(key)
+            if entry is not None:
+                stored_at, value = entry
+                if time.time() - stored_at > ttl:
+                    self._drop(key)
+                    entry = None
+        if entry is None:
+            entry = self._from_store(key, ttl)
+        with self._lock:
             if entry is None:
                 self.misses += 1
                 return MISSING
-            stored_at, value = entry
-            if time.time() - stored_at > ttl:
-                self._drop(key)
-                self.misses += 1
-                return MISSING
+            value = entry[1]
             if value is NEGATIVE:
                 self.negative_hits += 1
                 return NEGATIVE
             self.hits += 1
             return value
 
+    def _from_store(self, key, ttl):
+        """A fresh entry from the file, copied into memory with the time
+        it was first stored, so its TTL runs on from there; or None."""
+        if self.store is None or not self.store.enabled:
+            return None
+        found = self.store.get(self.namespace, key, ttl)
+        if found is None:
+            return None
+        with self._lock:
+            self._remember(key, found[1], found[0])
+        return found
+
     def put(self, key, value):
         with self._lock:
-            if key not in self._data and len(self._data) >= self.max_entries:
-                # Oldest-first. A plain dict in the ThePornDB provider only
-                # ever dropped an entry when that exact key was requested
-                # again after expiry, so it grew for the life of the
-                # process.
-                while self._order and len(self._data) >= self.max_entries:
-                    self._drop(self._order[0])
-                    self.evictions += 1
-            if key not in self._data:
-                self._order.append(key)
-            self._data[key] = (time.time(), value)
+            self._remember(key, value, time.time())
+        if self.store is not None:
+            self.store.put(self.namespace, key, value)
+
+    def _remember(self, key, value, stored_at):
+        """Into memory. Caller holds the lock."""
+        if key not in self._data and len(self._data) >= self.max_entries:
+            # Oldest-first. A plain dict in the ThePornDB provider only
+            # ever dropped an entry when that exact key was requested
+            # again after expiry, so it grew for the life of the process.
+            while self._order and len(self._data) >= self.max_entries:
+                self._drop(self._order[0])
+                self.evictions += 1
+        if key not in self._data:
+            self._order.append(key)
+        self._data[key] = (stored_at, value)
 
     def _drop(self, key):
         """Remove one key. Caller holds the lock."""
@@ -83,6 +108,8 @@ class Cache(object):
             self._data.clear()
             del self._order[:]
             self._keylocks.clear()
+        if self.store is not None:
+            self.store.clear(self.namespace)
 
     # -------------------------------------------------------- single-flight
 

@@ -31,13 +31,15 @@ import time
 
 import requests
 
+from . import cache_store
 from .cache_core import Cache, MISSING, NEGATIVE
 from .config import api_key_problem, config
 
 log = logging.getLogger(__name__)
 
 _local = threading.local()
-_cache = Cache(max_entries=config.cache_max_entries)
+_cache = Cache(max_entries=config.cache_max_entries,
+               store=cache_store.shared(config), namespace='tvdb')
 
 _token = {'value': None, 'at': 0.0}
 _token_lock = threading.Lock()
@@ -59,6 +61,8 @@ def cache_stats():
         'staticTtl': config.static_cache_ttl,
         'negativeTtl': config.negative_cache_ttl,
     })
+    store = _cache.store
+    stats['file'] = store.stats() if store is not None else {'enabled': False}
     return stats
 
 

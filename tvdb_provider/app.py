@@ -108,5 +108,15 @@ def create_app():
     else:
         log.error('TheTVDB rejected the API key and PIN')
 
+    # The file is opened at import, before logging is set up, so its
+    # state is said again here where it will be seen.
+    store = tvdb._cache.store
+    if store is not None and store.enabled:
+        log.info('cache file %s: %d entries kept from before',
+                 store.path, store.rows())
+    elif store is not None:
+        log.error('TVDB_CACHE_FILE is set but not in use, so the cache is '
+                  'in memory only: %s', store.error)
+
     log.info('provider %s registered at %s', config.identifier, PATH)
     return app

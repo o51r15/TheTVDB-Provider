@@ -126,6 +126,11 @@ class Config(object):
     # this each retry was a fresh upstream call for a known-absent record.
     negative_cache_ttl = _int('TVDB_NEGATIVE_CACHE_TTL', 300)
     cache_max_entries = _int('TVDB_CACHE_MAX_ENTRIES', 2000)
+    # Optional: also keep the cache in this SQLite file, so a restart or an
+    # update doesn't start cold. Empty (the default) keeps it in memory
+    # only, exactly as before. Same TTLs either way.
+    cache_file = _str('TVDB_CACHE_FILE', '').strip()
+    cache_file_max_entries = _int('TVDB_CACHE_FILE_MAX_ENTRIES', 50000)
     # A v4 token is long-lived, but re-login on 401 is what actually keeps
     # the provider up; this only forces a refresh before that happens.
     token_ttl = _int('TVDB_TOKEN_TTL', 2592000)

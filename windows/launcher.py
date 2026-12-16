@@ -78,6 +78,14 @@ def read_env_file(path):
     return loaded
 
 
+def resolve_cache_file(folder):
+    """A relative TVDB_CACHE_FILE is next to the exe, not wherever Windows
+    happened to start it from (System32 for a service or a shortcut)."""
+    value = os.environ.get('TVDB_CACHE_FILE', '').strip()
+    if value and not os.path.isabs(os.path.expanduser(value)):
+        os.environ['TVDB_CACHE_FILE'] = os.path.join(folder, value)
+
+
 def write_template(path):
     try:
         with open(bundled('.env.example'), encoding='utf-8') as fh:
@@ -128,6 +136,7 @@ def main():
         pause()
         return 1
     read_env_file(config_path)
+    resolve_cache_file(folder)
 
     # Config is read when the package is imported, so only import it now.
     log_path = setup_logging(folder)

@@ -13,7 +13,10 @@ COPY wsgi.py .
 # The repair script, for `docker exec`. Standard library only.
 COPY tools/ ./tools/
 
-RUN useradd --create-home --uid 1000 tvdb
+RUN useradd --create-home --uid 1000 tvdb \
+ && mkdir /data && chown tvdb:tvdb /data
+# Only used when TVDB_CACHE_FILE points here (/data/cache.db). Owned by
+# tvdb so a named volume mounted on it is writable without a chown.
 USER tvdb
 
 # 8081, so this can run alongside the ThePornDB provider on 8080.

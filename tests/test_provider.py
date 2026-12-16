@@ -9,6 +9,7 @@ import importlib
 import io
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -89,6 +90,17 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.config.api_key,
                          '0123abcd-4567-89ef-0123-456789abcdef')
         reload_config()  # back to the environment the other tests run in
+
+    def test_cache_file_is_off_unless_set(self):
+        cfg = reload_config(TVDB_CACHE_FILE=None,
+                            TVDB_CACHE_FILE_MAX_ENTRIES=None).config
+        self.assertEqual(cfg.cache_file, '')
+        self.assertEqual(cfg.cache_file_max_entries, 50000)
+        cfg = reload_config(TVDB_CACHE_FILE='  /data/cache.db  ',
+                            TVDB_CACHE_FILE_MAX_ENTRIES='nope').config
+        self.assertEqual(cfg.cache_file, '/data/cache.db')
+        self.assertEqual(cfg.cache_file_max_entries, 50000)
+        reload_config(TVDB_CACHE_FILE=None, TVDB_CACHE_FILE_MAX_ENTRIES=None)
 
 
 
@@ -2558,6 +2570,328 @@ class GuidTest(unittest.TestCase):
         config = reload_config(TVDB_GUID_TMDB='false').config
         self.assertFalse(config.guid_tmdb)
         self.assertTrue(config.guid_imdb and config.guid_tvdb)
+
+
+class StoreTest(unittest.TestCase):
+    """The optional SQLite file (TVDB_CACHE_FILE) on its own."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        from tvdb_provider import cache_store
+        self.mod = cache_store
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, 'cache.db')
+        self.stores = []
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def tearDown(self):
+        for store in self.stores:
+            store.close()
+
+    def store(self, path=None, **kwargs):
+        store = self.mod.Store(path or self.path, **kwargs)
+        self.stores.append(store)
+        return store
+
+    KEY = ('series/78874/episodes/default', (('page', 0),))
+
+    def test_put_then_get(self):
+        s = self.store()
+        self.assertTrue(s.enabled)
+        s.put('tvdb', self.KEY, {'episodes': [{'id': 1}]})
+        s.put('tvdb', ('theme', 'u'), 'https://x/1.mp3')
+        self.assertEqual(s.get('tvdb', self.KEY, 60)[1],
+                         {'episodes': [{'id': 1}]})
+        self.assertEqual(s.get('tvdb', ('theme', 'u'), 60)[1],
+                         'https://x/1.mp3')
+        self.assertIsNone(s.get('tvdb', ('nothing',), 60))
+
+    def test_survives_a_restart_with_its_age(self):
+        s = self.store()
+        s.put('tvdb', self.KEY, [1, 2], stored_at=time.time() - 100)
+        s.close()
+        again = self.store()
+        self.assertIsNone(again.get('tvdb', self.KEY, 50))   # too old
+        stored_at, value = again.get('tvdb', self.KEY, 200)
+        self.assertEqual(value, [1, 2])
+        self.assertLess(stored_at, time.time() - 99)
+
+    def test_negative_entries_kept(self):
+        s = self.store()
+        s.put('tvdb', self.KEY, cache_core.NEGATIVE)
+        self.assertIs(s.get('tvdb', self.KEY, 60)[1], cache_core.NEGATIVE)
+
+    def test_namespaces_kept_apart(self):
+        s = self.store()
+        s.put('tvdb', ('k',), 'tvdb value')
+        s.put('fanart', ('k',), 'fanart value')
+        self.assertEqual(s.get('tvdb', ('k',), 60)[1], 'tvdb value')
+        self.assertEqual(s.get('fanart', ('k',), 60)[1], 'fanart value')
+        s.clear('fanart')
+        self.assertIsNone(s.get('fanart', ('k',), 60))
+        self.assertEqual(s.get('tvdb', ('k',), 60)[1], 'tvdb value')
+
+    def test_value_that_will_not_serialise_is_skipped(self):
+        s = self.store()
+        s.put('tvdb', ('k',), object())
+        self.assertIsNone(s.get('tvdb', ('k',), 60))
+        self.assertEqual(s.skipped, 1)
+        self.assertTrue(s.enabled)
+
+    def test_row_cap_drops_oldest(self):
+        s = self.store(max_entries=10)
+        with mock.patch.object(self.mod, 'TRIM_EVERY', 5):
+            for n in range(30):
+                s.put('tvdb', ('k', n), n, stored_at=1000000000 + n)
+        self.assertLessEqual(s.rows(), 10)
+        self.assertIsNotNone(s.get('tvdb', ('k', 29), 10 ** 10))
+        self.assertIsNone(s.get('tvdb', ('k', 0), 10 ** 10))
+
+    def test_startup_drops_what_no_ttl_could_use(self):
+        s = self.store()
+        s.put('tvdb', ('old',), 1, stored_at=time.time() - 1000)
+        s.put('tvdb', ('new',), 2)
+        s.close()
+        again = self.store(max_age=500)
+        self.assertEqual(again.rows(), 1)
+
+    def test_other_format_version_starts_over(self):
+        s = self.store()
+        s.put('tvdb', ('k',), 1)
+        s._conn.execute("UPDATE meta SET value='0' WHERE name='format'")
+        s.close()
+        self.assertEqual(self.store().rows(), 0)
+
+    def test_damaged_file_is_set_aside(self):
+        with open(self.path, 'wb') as fh:
+            fh.write(b'this is not a database' * 100)
+        with self.assertLogs('tvdb_provider.cache_store', 'WARNING'):
+            s = self.store()
+        self.assertTrue(s.enabled)
+        self.assertTrue(os.path.exists(self.path + '.bad'))
+        s.put('tvdb', ('k',), 1)
+        self.assertEqual(s.get('tvdb', ('k',), 60)[1], 1)
+
+    def test_unusable_path_means_memory_only(self):
+        blocker = os.path.join(self.dir, 'afile')
+        with open(blocker, 'w') as fh:
+            fh.write('x')
+        with self.assertLogs('tvdb_provider.cache_store', 'WARNING'):
+            s = self.store(os.path.join(blocker, 'cache.db'))
+        self.assertFalse(s.enabled)
+        self.assertIn('cannot use', s.error)
+        s.put('tvdb', ('k',), 1)            # no exception
+        self.assertIsNone(s.get('tvdb', ('k',), 60))
+        self.assertFalse(s.stats()['enabled'])
+
+    def test_failure_while_running_turns_it_off(self):
+        s = self.store()
+        s._conn.close()                     # anything SQLite might throw
+        with self.assertLogs('tvdb_provider.cache_store', 'WARNING'):
+            s.put('tvdb', ('k',), 1)
+        self.assertFalse(s.enabled)
+        self.assertIn('write failed', s.error)
+        self.assertIsNone(s.get('tvdb', ('k',), 60))
+
+    def test_threads(self):
+        import threading
+        s = self.store()
+        errors = []
+
+        def work(t):
+            try:
+                for n in range(200):
+                    s.put('tvdb', ('k', t, n), {'n': n})
+                    got = s.get('tvdb', ('k', t, n), 60)
+                    if got is None or got[1] != {'n': n}:
+                        errors.append((t, n, got))
+            except Exception as exc:        # pragma: no cover
+                errors.append(exc)
+        threads = [threading.Thread(target=work, args=(t,))
+                   for t in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertTrue(s.enabled)
+        self.assertEqual(s.rows(), 1600)
+
+    def test_stats(self):
+        s = self.store()
+        s.put('tvdb', ('k',), 1)
+        s.get('tvdb', ('k',), 60)
+        stats = s.stats()
+        self.assertEqual((stats['enabled'], stats['entries'],
+                          stats['writes'], stats['diskHits']),
+                         (True, 1, 1, 1))
+        self.assertGreater(stats['bytes'], 0)
+        self.assertNotIn('error', stats)
+
+
+class CacheFileTest(StoreTest.__base__):
+    """The memory cache with the file behind it (TVDB_CACHE_FILE)."""
+
+    setUp = StoreTest.setUp
+    tearDown = StoreTest.tearDown
+    store = StoreTest.store
+
+    def cache(self, store):
+        return cache_core.Cache(max_entries=50, store=store)
+
+    def restart(self):
+        """What a container restart leaves: the file, nothing in memory."""
+        for s in self.stores:
+            s.close()
+        return self.cache(self.store())
+
+    def test_off_by_default(self):
+        from tvdb_provider import cache_store, fanart
+        self.assertEqual(tvdb.config.cache_file, '')
+        self.assertIsNone(tvdb._cache.store)
+        self.assertIsNone(fanart._cache.store)
+        self.assertIsNone(cache_store.shared(tvdb.config))
+
+    def test_one_shared_file_two_namespaces(self):
+        from tvdb_provider import cache_store, fanart
+        self.assertEqual((tvdb._cache.namespace, fanart._cache.namespace),
+                         ('tvdb', 'fanart'))
+        cfg = mock.Mock(cache_file=self.path, cache_file_max_entries=100,
+                        cache_ttl=1, static_cache_ttl=2, episode_cache_ttl=3,
+                        negative_cache_ttl=4, fanart_cache_ttl=5)
+        with mock.patch.dict(cache_store._shared, clear=True):
+            first = cache_store.shared(cfg)
+            self.stores.append(first)
+            self.assertIs(cache_store.shared(cfg), first)
+            self.assertEqual(first.max_age, 5)
+
+    def test_entry_survives_a_restart(self):
+        c = self.cache(self.store())
+        c.put(('series/78874', ()), {'name': 'Firefly'})
+        c = self.restart()
+        self.assertEqual(c.get(('series/78874', ()), 60), {'name': 'Firefly'})
+        self.assertEqual((c.hits, c.misses), (1, 0))
+        # Now in memory: the second read doesn't touch the file.
+        disk = self.stores[-1].disk_hits
+        self.assertEqual(c.get(('series/78874', ()), 60), {'name': 'Firefly'})
+        self.assertEqual(self.stores[-1].disk_hits, disk)
+
+    def test_restart_does_not_make_anything_younger(self):
+        s = self.store()
+        s.put('tvdb', ('k',), 'v', stored_at=time.time() - 100)
+        c = self.restart()
+        self.assertIs(c.get(('k',), 50), cache_core.MISSING)
+        self.assertEqual(c.get(('k',), 200), 'v')
+        # Copied into memory with its first-stored time, not now.
+        self.assertLess(c._data[('k',)][0], time.time() - 99)
+        self.assertIs(c.get(('k',), 50), cache_core.MISSING)
+
+    def test_known_missing_survives_a_restart(self):
+        c = self.cache(self.store())
+        c.put(('series/1', ()), cache_core.NEGATIVE)
+        c = self.restart()
+        self.assertIs(c.get(('series/1', ()), 60), cache_core.NEGATIVE)
+        self.assertEqual(c.negative_hits, 1)
+
+    def test_clear_empties_the_file_too(self):
+        s = self.store()
+        s.put('fanart', ('tv/1',), {'x': 1})
+        c = self.cache(s)
+        c.put(('k',), 1)
+        c.clear()
+        self.assertIsNone(s.get('tvdb', ('k',), 60))
+        self.assertIsNotNone(s.get('fanart', ('tv/1',), 60))
+
+    def test_file_failing_leaves_memory_working(self):
+        s = self.store()
+        c = self.cache(s)
+        s._conn.close()
+        with self.assertLogs('tvdb_provider.cache_store', 'WARNING'):
+            c.put(('k',), 1)
+        self.assertFalse(s.enabled)
+        self.assertEqual(c.get(('k',), 60), 1)
+        self.assertIs(c.get(('other',), 60), cache_core.MISSING)
+
+    def test_client_skips_thetvdb_after_a_restart(self):
+        # Through the real get_json path: fetched once, then a restart,
+        # then served from the file with no upstream call.
+        class Resp(object):
+            status_code = 200
+
+            def json(self):
+                return {'data': {'id': 78874, 'name': 'Firefly'}}
+        session = mock.Mock()
+        session.get.return_value = Resp()
+        with mock.patch.object(tvdb, 'login', lambda force=False: 't'), \
+                mock.patch.object(tvdb, '_session', lambda: session), \
+                mock.patch.object(tvdb, '_cache', self.cache(self.store())):
+            self.assertEqual(tvdb.series(78874)['name'], 'Firefly')
+            self.assertEqual(session.get.call_count, 1)
+            tvdb._cache = self.restart()
+            self.assertEqual(tvdb.series(78874)['name'], 'Firefly')
+            self.assertEqual(session.get.call_count, 1)
+            self.assertEqual(tvdb._cache.upstream_calls, 0)
+
+    def health(self, cache):
+        from tvdb_provider import app as app_mod
+        with mock.patch.object(tvdb, 'login', lambda force=False: 't'), \
+                mock.patch.object(tvdb, '_cache', cache):
+            with self.assertLogs('tvdb_provider.app', 'INFO') as logs:
+                client = app_mod.create_app().test_client()
+            body = client.get('/health').get_json()
+        return body['cache']['file'], '\n'.join(logs.output)
+
+    def test_health_says_off_by_default(self):
+        info, logs = self.health(cache_core.Cache())
+        self.assertEqual(info, {'enabled': False})
+        self.assertNotIn('cache file', logs)
+        self.assertNotIn('TVDB_CACHE_FILE', logs)
+
+    def test_health_and_startup_with_the_file(self):
+        s = self.store()
+        s.put('tvdb', ('k',), 1)
+        info, logs = self.health(self.cache(s))
+        self.assertTrue(info['enabled'])
+        self.assertEqual((info['entries'], info['path']), (1, s.path))
+        self.assertGreater(info['bytes'], 0)
+        self.assertIn('cache file %s: 1 entries' % s.path, logs)
+
+    def test_health_and_startup_say_why_it_is_off(self):
+        blocker = os.path.join(self.dir, 'afile')
+        with open(blocker, 'w') as fh:
+            fh.write('x')
+        with self.assertLogs('tvdb_provider.cache_store', 'WARNING'):
+            s = self.store(os.path.join(blocker, 'cache.db'))
+        info, logs = self.health(self.cache(s))
+        self.assertFalse(info['enabled'])
+        self.assertIn('cannot use', info['error'])
+        self.assertIn('TVDB_CACHE_FILE is set but not in use', logs)
+
+    def test_windows_puts_a_plain_name_next_to_the_exe(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            'launcher', os.path.join(os.path.dirname(__file__), '..',
+                                     'windows', 'launcher.py'))
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        exe = os.path.abspath(self.dir)
+        elsewhere = os.path.join(exe, 'other', 'c.db')
+        for value, want in (('tvdb-cache.db',
+                             os.path.join(exe, 'tvdb-cache.db')),
+                            (elsewhere, elsewhere), ('', '')):
+            with mock.patch.dict(os.environ, {'TVDB_CACHE_FILE': value}):
+                launcher.resolve_cache_file(exe)
+                self.assertEqual(os.environ['TVDB_CACHE_FILE'], want, value)
+        with mock.patch.dict(os.environ, clear=False):
+            os.environ.pop('TVDB_CACHE_FILE', None)
+            launcher.resolve_cache_file(exe)
+            self.assertNotIn('TVDB_CACHE_FILE', os.environ)
+        # The template the exe writes mentions the setting once.
+        template = os.path.join(self.dir, 'tvdb-provider.env')
+        launcher.write_template(template)
+        with open(template, encoding='utf-8') as fh:
+            self.assertEqual(fh.read().count('#TVDB_CACHE_FILE='), 1)
 
 
 if __name__ == '__main__':
