@@ -325,33 +325,26 @@ def episode_numbers(ep, order):
 # -------------------------------------------------------------------- mapping
 
 def content_rating(record):
-    """The rating for the library's certification country, in Plex's form.
+    """The rating for the library's certification country, in Plex's form,
+    or None when TheTVDB has none for that country.
 
     TheTVDB lists one rating per country (Breaking Bad: gbr 18, usa TV-MA).
-    Taken in order: the library's country, the show's own country, the US,
-    then whatever is listed first. Plex writes US ratings bare and every
-    other country's with a prefix: TV-MA, gb/18, de/16.
+    Only the library's country counts (the US when Plex sends none).
+    Before 1.4 the show's own country, the US, then whatever came first
+    were tried in turn, so a US library could show Ocean's Eleven as
+    br/12; a rating from another country is worse than none. Plex writes
+    US ratings bare and every other country's with a prefix: TV-MA, gb/18,
+    de/16.
     """
-    ratings = [r for r in (record.get('contentRatings') or [])
-               if isinstance(r, dict) and r.get('name')]
-    if not ratings:
-        return None
-    by_country = {}
-    for r in ratings:
-        by_country.setdefault(mapping.text_of(r.get('country')).lower(), r)
-    for country in (locale.request_country(),
-                    mapping.text_of(record.get('originalCountry')).lower(),
-                    'usa'):
-        if country in by_country:
-            chosen = by_country[country]
-            break
-    else:
-        chosen = ratings[0]
-    country = mapping.text_of(chosen.get('country')).lower()
-    prefix = locale.COUNTRY_ALPHA2.get(country)
-    if country == 'usa' or not prefix:
-        return chosen['name']
-    return '%s/%s' % (prefix, chosen['name'])
+    country = locale.request_country()
+    for r in record.get('contentRatings') or []:
+        if isinstance(r, dict) and r.get('name') and \
+                mapping.text_of(r.get('country')).lower() == country:
+            prefix = locale.COUNTRY_ALPHA2.get(country)
+            if country == 'usa' or not prefix:
+                return r['name']
+            return '%s/%s' % (prefix, r['name'])
+    return None
 
 
 def series_to_show(series, identifier, extended=None, translations=None,
@@ -807,6 +800,56 @@ def rank_by_title(rows, query, year):
     return sorted(rows, key=rank)
 
 
+# Match scores. Plex takes the top result of an automatic match only when
+# it scores high enough; the line isn't documented for custom providers,
+# and Plex's older agents used roughly 80. A guess (a film or show that
+# isn't named like the title, or is years off) stays well under it, so an
+# item TheTVDB doesn't have is left unmatched rather than matched wrong.
+# Fix Match still lists every result.
+SCORE_SURE, SCORE_FLOOR = 100, 82
+SCORE_NO_YEAR, SCORE_YEARS_OFF, SCORE_GUESS = 75, 60, 50
+
+
+def _row_year(row):
+    text = mapping.text_of(row.get('year')) if isinstance(row, dict) else ''
+    return int(text) if text.isdigit() else None
+
+
+def match_scores(rows, query, year=None, trusted=()):
+    """A score per row, in the rows' order, never rising.
+
+    Named like the query (its name, a translation or an alias) and within
+    a year of the asked year (or no year asked): 100, then 98, ... down to
+    82. Named, with no year on TheTVDB: 75 (it can be the one, but The
+    Mikado (1983) found an undated "The Mikado" that wasn't). Named but
+    further out: 60.
+    Anything else is a guess: 50 and down. `trusted` holds the index of
+    rows a narrower search already vouched for; they count as named.
+    """
+    wanted = _comparable(query)
+    out, last, seen = [], SCORE_SURE, {}
+    for i, row in enumerate(rows):
+        named = i in trusted or (
+            isinstance(row, dict) and bool(wanted) and
+            any(wanted in name_forms(n) for n in row_names(row)))
+        found = _row_year(row)
+        if not named:
+            base, floor = SCORE_GUESS, 1
+        elif not year or (found is not None and
+                          abs(found - int(year)) <= 1):
+            base, floor = SCORE_SURE, SCORE_FLOOR
+        elif found is None:
+            base, floor = SCORE_NO_YEAR, 61
+        else:
+            base, floor = SCORE_YEARS_OFF, 51
+        step = seen.get(base, 0)
+        seen[base] = step + 1
+        score = min(last, max(floor, base - 2 * step))
+        out.append(score)
+        last = score
+    return out
+
+
 def make_tv_provider(name, identifier, title):
     """The provider. Each show offers its own orders through SeasonType."""
     bp = Blueprint(name, __name__)
@@ -975,10 +1018,10 @@ def make_tv_provider(name, identifier, title):
         results = rank_by_title(results, query, year)
 
         languages = locale.request_languages()
+        results = [r for r in results if isinstance(r, dict)]
+        scores = match_scores(results, query, year)
         items = []
         for idx, row in enumerate(results):
-            if not isinstance(row, dict):
-                continue
             series_id = row.get('tvdb_id') or row.get('id')
             if not series_id:
                 continue
@@ -991,7 +1034,7 @@ def make_tv_provider(name, identifier, title):
                 'title': mapping.in_language(row.get('translations'),
                                              languages,
                                              mapping.text_of(row.get('name'))),
-                'score': max(1, 100 - idx * 2),
+                'score': scores[idx],
             }
             guids = remote_guids(series_id, row)
             if guids:

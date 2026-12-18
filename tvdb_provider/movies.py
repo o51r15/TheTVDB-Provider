@@ -343,7 +343,8 @@ def _parts(query):
 
 
 def search(query, year=None):
-    """Movie search rows for a title, best first.
+    """(movie search rows for a title, best first; the indexes of rows found
+    by searching a piece of the title, which count as named).
 
     TheTVDB's year filter is exact, and a movie's year there is often a
     year off from Plex's (House: Plex 1985, TheTVDB 1986; Parasite: 2020
@@ -356,7 +357,7 @@ def search(query, year=None):
 
     A long title that finds nothing at all is tried in pieces (the part
     after a colon or dash first), keeping only films whose name contains
-    the piece and, with a year, are within a year of it.
+    every piece and, with a year, are within a year of it.
     """
     from .series import _comparable
     wanted = _comparable(query)
@@ -370,8 +371,11 @@ def search(query, year=None):
                      if _named(r, wanted)]
         if not near:
             anyyear = tvdb.search(query, kind='movie')
+            # Also a film of that name with no year on TheTVDB, which no
+            # year search can find.
             near = [r for r in anyyear
-                    if _named(r, wanted) and _distance(r, year) <= 1]
+                    if _named(r, wanted) and
+                    (_distance(r, year) <= 1 or _year_of(r) is None)]
             if not near and not rows:
                 # Nothing from that year at all: a folder year that is
                 # simply wrong shouldn't cost the match.
@@ -392,15 +396,21 @@ def search(query, year=None):
                     if _named(r, wanted)]
             if rows:
                 break
+    trusted_ids = set()
     if not rows:
-        for piece in _parts(query):
-            want = _comparable(piece)
+        pieces = _parts(query)
+        every = [_comparable(p) for p in pieces]
+        for piece in pieces:
+            # A film counts only if its name holds every piece: "Marine:
+            # Earning the Title" searched as "Marine" found Marine Life.
             found = [r for r in tvdb.search(piece, kind='movie')
-                     if isinstance(r, dict) and want and
-                     want in _comparable(r.get('name')) and
+                     if isinstance(r, dict) and all(
+                         w and w in _comparable(r.get('name'))
+                         for w in every) and
                      (not year or _distance(r, year) <= 1)]
             if found:
                 rows = found
+                trusted_ids = {id(r) for r in found}
                 break
     seen, unique = set(), []
     for row in rows:
@@ -410,12 +420,13 @@ def search(query, year=None):
             seen.add(key)
             unique.append(row)
     order = {id(r): i for i, r in enumerate(unique)}
-    return sorted(unique, key=lambda r: (
+    ranked = sorted(unique, key=lambda r: (
         0 if _named(r, wanted) else 1,
         _year_bucket(r, year),
         0 if _own_name(r, wanted) else 1,
         _distance(r, year),
         order[id(r)]))
+    return ranked, {i for i, r in enumerate(ranked) if id(r) in trusted_ids}
 
 
 def match(hints, identifier):
@@ -440,11 +451,13 @@ def match(hints, identifier):
         query = query_from_file(mapping.hint(hints, mapping.FILE_KEYS))
     if not query:
         return []
+    from .series import match_scores
     year = mapping.hint_year(hints)
-    results = search(query, year)
+    results, trusted = search(query, year)
+    scores = match_scores(results, query, year, trusted)
     items = []
-    for row in results:
-        item = row_to_item(row, identifier, max(1, 100 - len(items) * 2))
+    for row, score in zip(results, scores):
+        item = row_to_item(row, identifier, score)
         if item:
             items.append(item)
     return items

@@ -2069,6 +2069,37 @@ class EpisodeOrderTest(unittest.TestCase):
         {'tvdb_id': '500', 'name': 'Bare', 'overview': 'Bare overview'},
     ]
 
+    def show_scores(self, title, year, rows):
+        saved = tvdb.search
+        tvdb.search = lambda query, *a, **k: rows
+        try:
+            body = {'type': 2, 'title': title}
+            if year:
+                body['year'] = year
+            response = self.client.post('/tvdb/library/metadata/matches',
+                                        json=body)
+        finally:
+            tvdb.search = saved
+        return [(m['ratingKey'], m['score']) for m in
+                response.get_json()['MediaContainer']['Metadata']]
+
+    def test_show_not_named_like_the_title_is_a_guess(self):
+        # A show TheTVDB doesn't have mustn't come back at 100, or Plex
+        # applies whatever the fuzzy search put first.
+        rows = [{'tvdb_id': '1', 'name': 'Fireflies', 'year': '2010'},
+                {'tvdb_id': '78874', 'name': 'Firefly', 'year': '2002'}]
+        self.assertEqual(self.show_scores('Firefly', 2002, rows),
+                         [('show-78874', 100), ('show-1', 50)])
+        self.assertEqual(self.show_scores('Fireflyz', None, rows[:1]),
+                         [('show-1', 50)])
+
+    def test_show_years_off_is_below_auto_match(self):
+        rows = [{'tvdb_id': '9', 'name': 'Scrubs', 'year': '2001'}]
+        self.assertEqual(self.show_scores('Scrubs', 2026, rows),
+                         [('show-9', 60)])
+        self.assertEqual(self.show_scores('Scrubs', 2002, rows),
+                         [('show-9', 100)])
+
     def test_search_results_in_library_language(self):
         items = self.search_match(self.SEARCH_ROWS,
                                   {'X-Plex-Language': 'de-DE'})
@@ -2099,14 +2130,18 @@ class EpisodeOrderTest(unittest.TestCase):
         self.assertEqual(self.rated(self.BREAKING_BAD, 'GB', 'usa'), 'gb/18')
         self.assertEqual(self.rated(self.BREAKING_BAD, 'US', 'usa'), 'TV-MA')
 
-    def test_rating_falls_back_to_home_country_then_us(self):
-        # 1.0 sent the first in the list, so US libraries got a bare 18.
+    def test_no_rating_when_the_library_country_has_none(self):
+        # Before 1.4 the show's own country, then the US, then the first
+        # listed were tried, and a US library could show a Brazilian br/12.
         self.assertEqual(self.rated(self.BREAKING_BAD), 'TV-MA')
-        self.assertEqual(self.rated(self.BREAKING_BAD, 'DE', 'usa'), 'TV-MA')
-        self.assertEqual(self.rated(self.BREAKING_BAD, 'DE', 'gbr'), 'gb/18')
+        self.assertIsNone(self.rated(self.BREAKING_BAD, 'DE', 'usa'))
+        self.assertIsNone(self.rated(self.BREAKING_BAD, 'DE', 'gbr'))
+        self.assertIsNone(
+            self.rated([{'name': '16', 'country': 'deu'}], 'FR'))
         self.assertEqual(
-            self.rated([{'name': '16', 'country': 'deu'}], 'FR'), 'de/16')
-        self.assertEqual(self.rated([{'name': 'X'}]), 'X')
+            self.rated([{'name': '16', 'country': 'deu'}], 'DE'), 'de/16')
+        self.assertIsNone(self.rated([{'name': '12', 'country': 'bra'}]))
+        self.assertIsNone(self.rated([{'name': 'X'}]))
         self.assertIsNone(self.rated([]))
 
     def test_per_order_providers_are_gone(self):
@@ -3203,6 +3238,93 @@ class MovieTest(unittest.TestCase):
         })
         found = self.match(title='Ghost Game', year=2024)
         self.assertEqual(found[0]['ratingKey'], 'movie-368318')
+
+    def scores(self, found):
+        return [(m['ratingKey'], m['score']) for m in found]
+
+    def test_a_film_tvdb_lacks_is_only_a_guess_below_auto_match(self):
+        # Seen live: "Mister Sleep" (2024) isn't on TheTVDB and the search
+        # offered Sleepy Hollow at 100, which Plex would have applied.
+        self.search_table({
+            ('Mister Sleep', '2024'): [],
+            ('Mister Sleep', None): [self.row(1403, 'Sleepy Hollow', 1999),
+                                     self.row(7, 'Mr. Sleep Tight', 2010)],
+        })
+        found = self.match(title='Mister Sleep', year=2024)
+        # The nearer year first, both guesses.
+        self.assertEqual(self.scores(found),
+                         [('movie-7', 50), ('movie-1403', 48)])
+
+    def test_same_name_years_off_is_below_auto_match(self):
+        # From the Dark (2020) isn't on TheTVDB; the 2014 film is.
+        self.search_table({
+            ('From the Dark', None): [self.row(15952, 'From the Dark',
+                                               2014)],
+        })
+        found = self.match(title='From the Dark', year=2020)
+        self.assertEqual(self.scores(found), [('movie-15952', 60)])
+
+    def test_scores_by_how_sure_the_match_is(self):
+        self.search_table({
+            ('Ghost Game', '2024'): [self.row(9, 'Ghost Gamer', 2024)],
+            ('Ghost Game', '2023'): [],
+            ('Ghost Game', '2025'): [],
+            ('Ghost Game', None): [self.row(368318, 'Ghost Game', '')],
+        })
+        found = self.match(title='Ghost Game', year=2024)
+        self.assertEqual(self.scores(found),
+                         [('movie-368318', 75), ('movie-9', 50)])
+
+    def test_named_within_a_year_is_sure(self):
+        found = self.match(title='The Matrix', year=1999)
+        self.assertEqual(self.scores(found),
+                         [('movie-169', 100), ('movie-555', 50)])
+
+    def test_a_piece_of_a_long_title_is_trusted(self):
+        self.search_table({
+            ('The Force Awakens', None): [
+                self.row(213, 'Star Wars: The Force Awakens', 2015)],
+        })
+        found = self.match(
+            title='Star Wars: Episode VII - The Force Awakens', year=2015)
+        self.assertEqual(self.scores(found), [('movie-213', 100)])
+
+    def test_scores_never_rise_down_the_list(self):
+        from tvdb_provider.series import match_scores
+        rows = [{'name': 'Dune', 'year': str(y)} for y in range(1980, 2000)]
+        rows += [{'name': 'Other', 'year': '1990'},
+                 {'name': 'Dune', 'year': ''}]
+        scores = match_scores(rows, 'Dune', None)
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        self.assertEqual(scores[0], 100)
+        self.assertTrue(all(sc >= 82 for sc in scores[:20]))
+        self.assertLessEqual(scores[20], 50)
+
+    def test_a_slash_in_a_title_is_not_a_path(self):
+        # "Self/less" was cut at the slash and searched as "less", which
+        # found a film called Less and put it at auto-match level.
+        self.search_table({
+            ('Self/less', '2015'): [self.row(1262, 'Self/less', 2015)],
+            ('less', '2015'): [self.row(1, 'Less', 2015)],
+        })
+        found = self.match(title='Self/less', year=2015)
+        self.assertEqual(self.scores(found), [('movie-1262', 100)])
+        self.assertEqual(mapping.clean_title('Self/less'), 'Self/less')
+        self.assertEqual(mapping.clean_title('Love/Hate'), 'Love/Hate')
+        for path, want in (('/tv/Firefly/Serenity.mkv', 'Serenity'),
+                           ('C:\\tv\\Firefly', 'Firefly'),
+                           ('Firefly/x.mkv', 'x')):
+            self.assertEqual(mapping.clean_title(path), want, path)
+
+    def test_every_piece_must_be_in_the_name(self):
+        # "Marine: Earning the Title" searched as "Marine" found Marine
+        # Life (2000) and trusted it.
+        self.search_table({
+            ('Earning the Title', None): [],
+            ('Marine', None): [self.row(118476, 'Marine Life', 2000)],
+        })
+        self.assertEqual(
+            self.match(title='Marine: Earning the Title', year=1999), [])
 
     def test_title_from_the_file_when_plex_sends_none(self):
         from tvdb_provider import movies

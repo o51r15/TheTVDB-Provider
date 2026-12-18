@@ -193,10 +193,26 @@ def guid_tvdb_id(hints, identifier):
 ACRONYM_RE = re.compile(r'(?<![A-Za-z0-9])(?:[A-Za-z]\.){2,}')
 
 
+_FILE_EXT_RE = re.compile(r'\.[A-Za-z0-9]{2,4}$')
+
+
+def looks_like_path(text):
+    """A file path rather than a title with a slash in it.
+
+    "Self/less" and "Love/Hate" are titles: cutting them at the slash
+    searched for "less" and found a film called Less. A backslash, two or
+    more slashes, or a slash and a file extension make it a path.
+    """
+    text = text_of(text)
+    if '\\' in text or text.count('/') >= 2:
+        return True
+    return '/' in text and bool(_FILE_EXT_RE.search(text))
+
+
 def clean_title(text):
     """A searchable show title out of a title or filename hint."""
     text = text_of(text)
-    if config.strip_path:
+    if config.strip_path and looks_like_path(text):
         text = re.split(r'[\\/]', text)[-1]
     text = re.sub(r'\.(mkv|mp4|avi|m4v|ts|mov|wmv|flv|mpg)$', '', text,
                   flags=re.I)
