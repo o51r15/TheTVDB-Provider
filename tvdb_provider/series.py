@@ -850,6 +850,22 @@ def match_scores(rows, query, year=None, trusted=()):
     return out
 
 
+def for_request(items, hints):
+    """The match results to answer with.
+
+    Fix Match (manual) gets every result, best first. An automatic match
+    gets only sure ones (SCORE_FLOOR and up), capped at TVDB_MAX_RESULTS,
+    and nothing at all when none is sure. Plex applies the top result of
+    an automatic match whatever its score: in a real refresh it applied a
+    50 ("Yellow Mirror" (2026), which TheTVDB doesn't have, became a 1984
+    film). An item left unmatched can be fixed; a wrong match looks right.
+    """
+    if truthy(hints.get('manual')):
+        return items
+    return [i for i in items
+            if i.get('score', 0) >= SCORE_FLOOR][:config.max_results]
+
+
 def make_tv_provider(name, identifier, title):
     """The provider. Each show offers its own orders through SeasonType."""
     bp = Blueprint(name, __name__)
@@ -1057,8 +1073,7 @@ def make_tv_provider(name, identifier, title):
         # true size. Truncating to the page size first made every page
         # after the first empty while totalSize reported the truncated
         # count.
-        if not hints.get('manual'):
-            items = items[:config.max_results]
+        items = for_request(items, hints)
         total = len(items)
         return box(items[start:start + size], offset=start, total=total)
 
@@ -1256,10 +1271,8 @@ def make_tv_provider(name, identifier, title):
         if mtype == movies.MOVIE:
             if not config.movies:
                 return box([])
-            items = movies.match(hints, identifier)
+            items = for_request(movies.match(hints, identifier), hints)
             start, size = paging()
-            if not hints.get('manual'):
-                items = items[:config.max_results]
             return box(items[start:start + size], offset=start,
                        total=len(items))
         if mtype == SHOW:

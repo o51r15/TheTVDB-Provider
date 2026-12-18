@@ -1655,11 +1655,16 @@ class EpisodeOrderTest(unittest.TestCase):
     def test_show_search_puts_exact_names_first(self):
         # TheTVDB's own order put the 1997 OVA "Rayearth" on top, and
         # Plex's automatic match takes the top result.
-        items = self.show_search({'title': 'Magic Knight Rayearth'},
-                                 self.RAYEARTH_ROWS)
+        items = self.show_search({'title': 'Magic Knight Rayearth',
+                                  'manual': 1}, self.RAYEARTH_ROWS)
         self.assertEqual([k for k, _ in items],
                          ['show-452013', 'show-71634', 'show-358557'])
         self.assertEqual(items[0][1], 100)
+        # An automatic match leaves out the OVA, which isn't named so.
+        items = self.show_search({'title': 'Magic Knight Rayearth'},
+                                 self.RAYEARTH_ROWS)
+        self.assertEqual([k for k, _ in items],
+                         ['show-452013', 'show-71634'])
 
     def test_show_search_year_breaks_a_tie(self):
         items = self.show_search(
@@ -2073,7 +2078,7 @@ class EpisodeOrderTest(unittest.TestCase):
         saved = tvdb.search
         tvdb.search = lambda query, *a, **k: rows
         try:
-            body = {'type': 2, 'title': title}
+            body = {'type': 2, 'title': title, 'manual': 1}
             if year:
                 body['year'] = year
             response = self.client.post('/tvdb/library/metadata/matches',
@@ -2092,6 +2097,23 @@ class EpisodeOrderTest(unittest.TestCase):
                          [('show-78874', 100), ('show-1', 50)])
         self.assertEqual(self.show_scores('Fireflyz', None, rows[:1]),
                          [('show-1', 50)])
+
+    def test_show_automatic_match_gets_only_sure_results(self):
+        rows = [{'tvdb_id': '1', 'name': 'Fireflies', 'year': '2010'},
+                {'tvdb_id': '78874', 'name': 'Firefly', 'year': '2002'}]
+        saved = tvdb.search
+        tvdb.search = lambda query, *a, **k: rows
+        try:
+            def auto(title):
+                r = self.client.post('/tvdb/library/metadata/matches',
+                                     json={'type': 2, 'title': title,
+                                           'year': 2002})
+                return [m['ratingKey'] for m in
+                        r.get_json()['MediaContainer']['Metadata']]
+            self.assertEqual(auto('Firefly'), ['show-78874'])
+            self.assertEqual(auto('Serenity'), [])
+        finally:
+            tvdb.search = saved
 
     def test_show_years_off_is_below_auto_match(self):
         rows = [{'tvdb_id': '9', 'name': 'Scrubs', 'year': '2001'}]
@@ -3085,8 +3107,12 @@ class MovieTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def match(self, **hints):
+    def match(self, auto=False, **hints):
+        """A movie match request. Fix Match (manual) unless auto=True,
+        so a test sees every result and its score."""
         hints.setdefault('type', 1)
+        if not auto:
+            hints.setdefault('manual', 1)
         resp = self.client.post('/tvdb/library/metadata/matches',
                                 json=hints)
         self.assertEqual(resp.status_code, 200)
@@ -3325,6 +3351,42 @@ class MovieTest(unittest.TestCase):
         })
         self.assertEqual(
             self.match(title='Marine: Earning the Title', year=1999), [])
+
+    def test_automatic_match_gets_only_sure_results(self):
+        # Seen in a real refresh: Plex applied a 50. "Yellow Mirror" (2026)
+        # isn't on TheTVDB and became a 1984 film.
+        self.search_table({
+            ('Yellow Mirror', None): [self.row(205411, 'Dorian Gray im '
+                                               'Spiegel der Boulevardpresse',
+                                               1984)],
+        })
+        self.assertEqual(self.match(auto=True, title='Yellow Mirror',
+                                    year=2026), [])
+        self.assertEqual(
+            self.scores(self.match(title='Yellow Mirror', year=2026)),
+            [('movie-205411', 50)])
+
+    def test_automatic_match_drops_the_unsure_keeps_the_sure(self):
+        found = self.match(auto=True, title='The Matrix', year=1999)
+        self.assertEqual(self.scores(found), [('movie-169', 100)])
+        for score in (75, 60):
+            self.search_table({
+                ('Ghost Game', '2024'): [], ('Ghost Game', '2023'): [],
+                ('Ghost Game', '2025'): [],
+                ('Ghost Game', None): [self.row(1, 'Ghost Game',
+                                                '' if score == 75 else 2010)],
+            })
+            self.assertEqual(self.match(auto=True, title='Ghost Game',
+                                        year=2024), [], score)
+
+    def test_an_id_match_is_sure_either_way(self):
+        found = self.match(auto=True, title='The Matrix {tvdb-169}')
+        self.assertEqual(self.scores(found), [('movie-169', 100)])
+
+    def test_manual_flag_spellings(self):
+        for flag in (1, '1', True, 'true'):
+            found = self.match(title='The Matrix', year=1999, manual=flag)
+            self.assertEqual(len(found), 2, flag)
 
     def test_title_from_the_file_when_plex_sends_none(self):
         from tvdb_provider import movies
