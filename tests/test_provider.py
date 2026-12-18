@@ -3715,15 +3715,27 @@ class PlexFallbackTest(unittest.TestCase):
         self.assertEqual([(m['ratingKey'], m['score']) for m in found],
                          [('plex-' + self.MOVIE_KEY, 81), ('movie-205411', 50)])
 
-    def test_a_sure_tvdb_match_stays_above_plex(self):
+    def test_no_plex_results_when_tvdb_has_a_sure_match(self):
+        # Seen live: Fix Match for "Code 3" (2025) listed TheTVDB's film at
+        # 100 and a different "Code 3" from Plex at 81. A title TheTVDB
+        # has is never offered from Plex.
         rows = [{'tvdb_id': '9', 'name': 'Yellow Mirror', 'year': '2026'}]
         with mock.patch.object(tvdb, 'search',
                                lambda q, year=None, kind='series': rows):
             found = self.post(type=1, title='Yellow Mirror', year=2026,
                               manual=1)
-        self.assertEqual([m['ratingKey'] for m in found],
-                         ['movie-9', 'plex-' + self.MOVIE_KEY])
-        self.assertGreater(found[0]['score'], found[1]['score'])
+        self.assertEqual([m['ratingKey'] for m in found], ['movie-9'])
+        self.assertEqual([c for c in self.calls if c[0] == 'POST'], [])
+
+    def test_plex_results_when_tvdb_has_only_unsure_ones(self):
+        for year in ('2010', ''):
+            rows = [{'tvdb_id': '9', 'name': 'Yellow Mirror', 'year': year}]
+            with mock.patch.object(tvdb, 'search',
+                                   lambda q, year=None, kind='series': rows):
+                found = self.post(type=1, title='Yellow Mirror', year=2026,
+                                  manual=1)
+            self.assertIn('plex-' + self.MOVIE_KEY,
+                          [m['ratingKey'] for m in found], year)
 
     def test_automatic_match_never_uses_plex(self):
         self.assertEqual(self.post(type=1, title='Yellow Mirror',

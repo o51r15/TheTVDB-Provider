@@ -6,7 +6,8 @@ show TheTVDB lacks could only be matched wrong or filled in by hand.
 
 Plex's metadata service (metadata.provider.plex.tv, what Plex Movie and
 Plex Series use) answers in the same format as this provider. With
-PLEX_TOKEN set, Fix Match lists Plex's results after TheTVDB's, and an
+PLEX_TOKEN set, Fix Match lists Plex's results when TheTVDB has no sure
+match for the title (nothing scoring 82 or more), and an
 item matched to one is served Plex's metadata through this provider from
 then on: seasons and episodes too. The library keeps this provider as its
 agent; only those items come from Plex.

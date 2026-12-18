@@ -1370,9 +1370,11 @@ def make_tv_provider(name, identifier, title):
                 items = for_request(movies.match(hints, identifier), hints)
             else:
                 items = match_show(hints)
-            # Fix Match only: Plex's own results after TheTVDB's, for the
-            # titles TheTVDB doesn't have.
-            if truthy(hints.get('manual')):
+            # Fix Match only, and only when TheTVDB has no sure match: a
+            # title TheTVDB has is never offered from Plex, so a library
+            # using this agent gets TheTVDB's data wherever there is any.
+            if truthy(hints.get('manual')) and not any(
+                    i.get('score', 0) >= SCORE_FLOOR for i in items):
                 items = items + plexmeta.fix_match_items(hints, identifier,
                                                          items)
                 items.sort(key=lambda i: -i.get('score', 0))
