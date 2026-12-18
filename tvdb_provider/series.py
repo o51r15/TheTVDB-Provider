@@ -14,7 +14,8 @@ with no order attached, so the order is part of the key:
 Keys without an order (v1.0.0's format) still parse, and are served in
 aired order.
 
-Movies are served by the same provider (see movies.py), under their own
+Movies are a second provider from the same server, at /tvdb/movies with
+their own identifier (see movies.py and make_tv_provider), under
 movie-<movieId> keys.
 """
 import logging
@@ -903,10 +904,29 @@ def for_request(items, hints):
             if i.get('score', 0) >= SCORE_FLOOR][:config.max_results]
 
 
-def make_tv_provider(name, identifier, title):
-    """The provider. Each show offers its own orders through SeasonType."""
+def make_tv_provider(name, identifier, title, media='tv'):
+    """One provider: media 'tv' (shows, seasons, episodes; each show offers
+    its own orders through SeasonType) or 'movie'.
+
+    Shows and movies are two providers with their own identifiers, never
+    one: Plex refuses a secondary provider whose types don't fit the
+    primary's, and Plex Movie is movies only, Plex Series TV only. A
+    provider declaring both could be a library's primary but never a
+    secondary anywhere (seen 2026-12-18: "The secondary provider's
+    metadata types are not compatible with the primary provider in the
+    group").
+    """
     bp = Blueprint(name, __name__)
     order = DEFAULT_ORDER
+    serves_movies = media == 'movie'
+
+    def not_ours(rating_key):
+        """A 404 for a key the other provider serves, else None."""
+        if plexmeta.plex_key(rating_key):
+            return None
+        if bool(movies.parse_key(rating_key)) != serves_movies:
+            return jsonify({'error': 'unrecognised rating key'}), 404
+        return None
 
     @bp.before_request
     def log_request():
@@ -986,8 +1006,7 @@ def make_tv_provider(name, identifier, title):
     @bp.route('/', methods=['GET'])
     def manifest():
         schemes = [{'scheme': identifier}]
-        kinds = ([movies.MOVIE] if config.movies else []) + \
-            [SHOW, SEASON, EPISODE]
+        kinds = [movies.MOVIE] if serves_movies else [SHOW, SEASON, EPISODE]
         return jsonify({'MediaProvider': {
             'identifier': identifier,
             'title': title,
@@ -1348,6 +1367,9 @@ def make_tv_provider(name, identifier, title):
             mtype = int(hints.get('type') or 0)
         except (TypeError, ValueError):
             mtype = 0
+        # Each provider answers only its own types.
+        if (mtype == movies.MOVIE) != serves_movies:
+            return box([])
 
         # Seasons and episodes of a show matched through Plex come from
         # Plex, which needs nothing from TheTVDB.
@@ -1365,8 +1387,6 @@ def make_tv_provider(name, identifier, title):
 
         if mtype in (movies.MOVIE, SHOW):
             if mtype == movies.MOVIE:
-                if not config.movies:
-                    return box([])
                 items = for_request(movies.match(hints, identifier), hints)
             else:
                 items = match_show(hints)
@@ -1396,10 +1416,11 @@ def make_tv_provider(name, identifier, title):
         key = plexmeta.plex_key(rating_key)
         if key:
             return plex_proxy(key)
+        wrong = not_ours(rating_key)
+        if wrong:
+            return wrong
         movie_id = movies.parse_key(rating_key)
         if movie_id:
-            if not config.movies:
-                return jsonify({'error': 'unrecognised rating key'}), 404
             if upstream_down():
                 return unavailable()
             record, translations = movies.load(movie_id)
@@ -1499,6 +1520,9 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/children', methods=['GET'])
     def children(rating_key):
+        wrong = not_ours(rating_key)
+        if wrong:
+            return wrong
         if plexmeta.plex_key(rating_key):
             return plex_proxy(plexmeta.plex_key(rating_key), '/children')
         if movies.parse_key(rating_key):
@@ -1559,6 +1583,9 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/grandchildren', methods=['GET'])
     def grandchildren(rating_key):
+        wrong = not_ours(rating_key)
+        if wrong:
+            return wrong
         if plexmeta.plex_key(rating_key):
             return plex_proxy(plexmeta.plex_key(rating_key),
                               '/grandchildren')
@@ -1605,6 +1632,9 @@ def make_tv_provider(name, identifier, title):
         """
         if plexmeta.plex_key(rating_key):
             return plex_proxy(plexmeta.plex_key(rating_key), '/images')
+        wrong = not_ours(rating_key)
+        if wrong:
+            return wrong
         movie_id = movies.parse_key(rating_key)
         kind, ident, season_no, key_order = parse_key(rating_key)
         if kind is None and not movie_id:

@@ -210,10 +210,15 @@ class Config(object):
     guid_imdb = _bool('TVDB_GUID_IMDB', True)
     guid_tmdb = _bool('TVDB_GUID_TMDB', True)
     guid_tvdb = _bool('TVDB_GUID_TVDB', True)
-    # Movies as well as shows, from the same provider and the same address:
-    # the manifest lists Plex's movie type too, so Plex offers this provider
-    # for movie libraries. Off takes movies out of the manifest again.
+    # Movies as well, as a second provider from the same server: add
+    # http://<host>:8081/tvdb/movies to Plex for movie libraries. Its own
+    # identifier, because Plex accepts a secondary provider only when its
+    # types fit the primary's (Plex Movie: movies; Plex Series: TV), so one
+    # provider for both could never be a secondary. Off: /tvdb only.
     movies = _bool('TVDB_MOVIES', True)
+    movies_identifier = _str('TVDB_MOVIES_IDENTIFIER',
+                             identifier + '.movies')
+    movies_title = _str('TVDB_MOVIES_TITLE', title + ' Movies')
     # Plex's own metadata in Fix Match, for the titles TheTVDB doesn't have
     # (see plexmeta.py). It needs a Plex account token; without one
     # nothing from Plex is offered. TVDB_PLEX_FALLBACK=false turns it off

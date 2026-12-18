@@ -3,7 +3,9 @@
 Plex is removing TheTVDB as a metadata source on 2026-12-03, and DVD and
 absolute episode ordering exist in Plex only through it.
 
-One provider, at /tvdb. Each show lists the TheTVDB orders it has, and
+Shows at /tvdb, movies at /tvdb/movies (two providers, so each can be a
+secondary under Plex Series or Plex Movie). Each show lists the TheTVDB
+orders it has, and
 Plex shows them in that show's Episode ordering setting. Up to v1.0.0
 there was one provider per order instead (/aired, /dvd, ...); those are
 gone.
@@ -21,6 +23,7 @@ from . import plexmeta, fanart, series, tvdb
 log = logging.getLogger(__name__)
 
 PATH = '/tvdb'
+MOVIES_PATH = '/tvdb/movies'
 
 
 def create_app():
@@ -32,6 +35,11 @@ def create_app():
     app.register_blueprint(
         series.make_tv_provider('tvdb', config.identifier, config.title),
         url_prefix=PATH)
+    if config.movies:
+        app.register_blueprint(
+            series.make_tv_provider('tvdbmovies', config.movies_identifier,
+                                    config.movies_title, media='movie'),
+            url_prefix=MOVIES_PATH)
 
     @app.route('/health')
     def health():
@@ -43,7 +51,10 @@ def create_app():
             'provider': {'path': PATH, 'identifier': config.identifier,
                          'title': config.title, 'version': config.version},
             'orderFallback': config.order_fallback,
-            'movies': config.movies,
+            'movies': ({'path': MOVIES_PATH,
+                        'identifier': config.movies_identifier,
+                        'title': config.movies_title}
+                       if config.movies else None),
             'plexFallback': plexmeta.searchable(),
             'cache': tvdb.cache_stats(),
             'fanart': fanart.stats(),
@@ -121,4 +132,7 @@ def create_app():
                   'in memory only: %s', store.error)
 
     log.info('provider %s registered at %s', config.identifier, PATH)
+    if config.movies:
+        log.info('provider %s registered at %s', config.movies_identifier,
+                 MOVIES_PATH)
     return app

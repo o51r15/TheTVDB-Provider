@@ -1,8 +1,10 @@
-"""Movies, served by the same provider as the shows.
+"""Movies, a second provider from the same server as the shows.
 
-The manifest lists Plex's movie type (1) next to show, season and episode,
-so Plex offers this provider for movie libraries too, at the same address.
-Movies have their own keys, so nothing here can be mistaken for a show:
+Served at /tvdb/movies with their own identifier (tv.plex.agents.custom.
+tvdb.movies by default) and only Plex's movie type (1). Plex accepts a
+secondary provider only when its types fit the primary's, and Plex Movie
+is movies only while Plex Series is TV only, so one provider for both
+could be a library's primary but never a secondary. Movie keys:
     movie-<movieId>    e.g. movie-169
 
 TheTVDB numbers movies and series separately (movie 169 is The Matrix,

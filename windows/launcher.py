@@ -158,6 +158,8 @@ def main():
     log.info('settings: %s', config_path)
     log.info('log file: %s', log_path or 'off')
     log.info('add this to Plex: http://<this-pc>:%d/tvdb', port)
+    log.info('and for movie libraries: http://<this-pc>:%d/tvdb/movies',
+             port)
     try:
         waitress.serve(app, host=host, port=port, threads=8,
                        ident='tvdb-provider')

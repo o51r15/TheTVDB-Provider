@@ -3143,33 +3143,51 @@ class MovieTest(unittest.TestCase):
         hints.setdefault('type', 1)
         if not auto:
             hints.setdefault('manual', 1)
-        resp = self.client.post('/tvdb/library/metadata/matches',
+        resp = self.client.post('/tvdb/movies/library/metadata/matches',
                                 json=hints)
         self.assertEqual(resp.status_code, 200)
         return resp.get_json()['MediaContainer']['Metadata']
 
     def movie(self, headers=None):
-        resp = self.client.get('/tvdb/library/metadata/movie-169',
+        resp = self.client.get('/tvdb/movies/library/metadata/movie-169',
                                headers=headers or {})
         self.assertEqual(resp.status_code, 200)
         return resp.get_json()['MediaContainer']['Metadata'][0]
 
     # ------------------------------------------------------------ manifest
 
-    def test_manifest_lists_movies_with_the_tv_types(self):
-        types = self.client.get('/tvdb').get_json()['MediaProvider']['Types']
-        self.assertEqual([t['type'] for t in types], [1, 2, 3, 4])
-        self.assertEqual({t['Scheme'][0]['scheme'] for t in types},
-                         {'tv.plex.agents.custom.tvdb'})
+    def test_movies_are_a_provider_of_their_own(self):
+        # One provider declaring movies and TV could never be a secondary:
+        # Plex refuses one whose types don't fit the primary's (Plex Movie
+        # is movies only, Plex Series TV only). Seen 2026-12-18.
+        movie = self.client.get('/tvdb/movies').get_json()['MediaProvider']
+        self.assertEqual([t['type'] for t in movie['Types']], [1])
+        self.assertEqual(movie['identifier'],
+                         'tv.plex.agents.custom.tvdb.movies')
+        self.assertEqual({t['Scheme'][0]['scheme'] for t in movie['Types']},
+                         {'tv.plex.agents.custom.tvdb.movies'})
+        tv = self.client.get('/tvdb').get_json()['MediaProvider']
+        self.assertEqual([t['type'] for t in tv['Types']], [2, 3, 4])
+        self.assertEqual(tv['identifier'], 'tv.plex.agents.custom.tvdb')
 
-    def test_movies_off_leaves_the_tv_manifest_as_it_was(self):
+    def test_each_provider_answers_only_its_own_types(self):
+        r = self.client.post('/tvdb/library/metadata/matches',
+                             json={'type': 1, 'title': 'The Matrix',
+                                   'manual': 1})
+        self.assertEqual(r.get_json()['MediaContainer']['Metadata'], [])
+        self.assertEqual(self.searches, [])
+        r = self.client.get('/tvdb/library/metadata/movie-169')
+        self.assertEqual(r.status_code, 404)
+        r = self.client.get('/tvdb/movies/library/metadata/show-78874')
+        self.assertEqual(r.status_code, 404)
+
+    def test_movies_off_serves_tv_only(self):
+        from tvdb_provider import app as app_mod
         with mock.patch.object(self.series.config, 'movies', False):
-            types = self.client.get('/tvdb').get_json()[
-                'MediaProvider']['Types']
-            self.assertEqual([t['type'] for t in types], [2, 3, 4])
-            self.assertEqual(self.match(title='The Matrix'), [])
-            resp = self.client.get('/tvdb/library/metadata/movie-169')
-            self.assertEqual(resp.status_code, 404)
+            client = app_mod.create_app().test_client()
+        self.assertEqual(client.get('/tvdb/movies').status_code, 404)
+        tv = client.get('/tvdb').get_json()['MediaProvider']
+        self.assertEqual([t['type'] for t in tv['Types']], [2, 3, 4])
 
     def test_setting_defaults_on(self):
         self.assertTrue(reload_config(TVDB_MOVIES=None).config.movies)
@@ -3183,7 +3201,7 @@ class MovieTest(unittest.TestCase):
         self.assertEqual(found[0]['ratingKey'], 'movie-169')
         self.assertEqual(found[0]['type'], 'movie')
         self.assertEqual(found[0]['guid'],
-                         'tv.plex.agents.custom.tvdb://movie/movie-169')
+                         'tv.plex.agents.custom.tvdb.movies://movie/movie-169')
         self.assertEqual([g['id'] for g in found[0]['Guid']],
                          ['imdb://tt0133093', 'tmdb://603', 'tvdb://169'])
         self.assertEqual(found[0]['year'], 1999)
@@ -3454,7 +3472,7 @@ class MovieTest(unittest.TestCase):
         # match, and it came straight back at 100.
         self.remote['tt0133093'] = [{'movie': {'id': 169}}]
         for hints in ({'guid': 'imdb://tt0133093'},
-                      {'guid': 'tv.plex.agents.custom.tvdb://movie/movie-169'},
+                      {'guid': 'tv.plex.agents.custom.tvdb.movies://movie/movie-169'},
                       {'guid': 'tvdb://169'}):
             found = self.match(auto=True, title='Yellow Mirror', year=2026,
                                **hints)
@@ -3482,7 +3500,7 @@ class MovieTest(unittest.TestCase):
     def test_own_guid_rematches_by_id(self):
         found = self.match(
             title='The Matrix',
-            guid='tv.plex.agents.custom.tvdb://movie/movie-169')
+            guid='tv.plex.agents.custom.tvdb.movies://movie/movie-169')
         self.assertEqual([m['ratingKey'] for m in found], ['movie-169'])
 
     def test_id_hints_off_searches_the_title(self):
@@ -3492,8 +3510,9 @@ class MovieTest(unittest.TestCase):
         self.assertEqual(self.searches[0][0], 'The Matrix')
 
     def test_show_matches_are_unchanged(self):
-        # A type 2 match still searches series, never movies.
-        self.match(type=2, title='The Matrix')
+        # A type 2 match on the TV provider still searches series only.
+        self.client.post('/tvdb/library/metadata/matches',
+                         json={'type': 2, 'title': 'The Matrix'})
         self.assertEqual({s[2] for s in self.searches}, {'series'})
 
     # ------------------------------------------------------------ metadata
@@ -3532,7 +3551,7 @@ class MovieTest(unittest.TestCase):
             self.assertNotIn(dropped, urls)
         self.assertEqual(m['thumb'], 'poster-en')
         self.assertEqual(m['art'], 'background')
-        resp = self.client.get('/tvdb/library/metadata/movie-169/images')
+        resp = self.client.get('/tvdb/movies/library/metadata/movie-169/images')
         self.assertEqual(
             [(i['type'], i['url'])
              for i in resp.get_json()['MediaContainer']['Image']], pairs)
@@ -3554,11 +3573,11 @@ class MovieTest(unittest.TestCase):
                           movies.remote_guids(169, record)], ['tvdb://169'])
 
     def test_unknown_movie_is_404_and_has_no_children(self):
-        resp = self.client.get('/tvdb/library/metadata/movie-999')
+        resp = self.client.get('/tvdb/movies/library/metadata/movie-999')
         self.assertEqual(resp.status_code, 404)
-        resp = self.client.get('/tvdb/library/metadata/movie-169/children')
+        resp = self.client.get('/tvdb/movies/library/metadata/movie-169/children')
         self.assertEqual(resp.get_json()['MediaContainer']['Metadata'], [])
-        resp = self.client.get('/tvdb/library/metadata/movie-abc')
+        resp = self.client.get('/tvdb/movies/library/metadata/movie-abc')
         self.assertEqual(resp.status_code, 404)
 
     def test_fanart_movie_art_comes_after_tvdb_by_tmdb_id(self):
@@ -3598,6 +3617,7 @@ class PlexFallbackTest(unittest.TestCase):
     and such an item is then served through this provider."""
 
     ID = 'tv.plex.agents.custom.tvdb'
+    MID = 'tv.plex.agents.custom.tvdb.movies'
     MOVIE_KEY = '6a556817f2b72cb524f83c4c'
     SHOW_KEY = '5d9c086c7d06d9001ffd27aa'
     SEASON_KEY = '5d9c09de08fddd001f2afb4c'
@@ -3684,7 +3704,8 @@ class PlexFallbackTest(unittest.TestCase):
         return self.Resp(404, {})
 
     def post(self, **hints):
-        r = self.client.post('/tvdb/library/metadata/matches', json=hints)
+        path = '/tvdb/movies' if hints.get('type') == 1 else '/tvdb'
+        r = self.client.post(path + '/library/metadata/matches', json=hints)
         self.assertEqual(r.status_code, 200)
         return r.get_json()['MediaContainer']['Metadata']
 
@@ -3694,7 +3715,7 @@ class PlexFallbackTest(unittest.TestCase):
         m = found[0]
         self.assertEqual(m['ratingKey'], 'plex-' + self.MOVIE_KEY)
         self.assertEqual(m['guid'], '%s://movie/plex-%s'
-                         % (self.ID, self.MOVIE_KEY))
+                         % (self.MID, self.MOVIE_KEY))
         self.assertEqual(m['key'], '/library/metadata/plex-' + self.MOVIE_KEY)
         self.assertTrue(m['summary'].startswith('[From Plex]'))
         self.assertEqual(m['score'], 81)
@@ -3806,7 +3827,7 @@ class PlexFallbackTest(unittest.TestCase):
                          '/library/metadata/plex-' + self.SHOW_KEY)
 
     def test_rematch_by_our_plex_guid_if_it_fits(self):
-        guid = '%s://movie/plex-%s' % (self.ID, self.MOVIE_KEY)
+        guid = '%s://movie/plex-%s' % (self.MID, self.MOVIE_KEY)
         found = self.post(type=1, title='Yellow Mirror', year=2026,
                           guid=guid)
         self.assertEqual([(m['ratingKey'], m['score']) for m in found],
