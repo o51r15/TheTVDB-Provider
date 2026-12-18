@@ -3140,6 +3140,20 @@ class ShowSearchTest(unittest.TestCase):
         self.assertEqual(self.match('1923'), [('show-416491', 100)])
         self.assertEqual(self.searched[0], ('1923', None))
 
+    def test_crew_photos_are_full_urls(self):
+        # Episode crew came with personImgURL as a path on TheTVDB's host.
+        out = mapping.people_by_job({'characters': [
+            {'personName': 'Vince Gilligan', 'peopleType': 'Writer',
+             'personImgURL': '/banners/v4/actor/270259/photo/6a8a.jpg'},
+            {'personName': 'Anna Gunn', 'peopleType': 'Actor',
+             'name': 'Skyler White',
+             'image': 'https://artworks.thetvdb.com/banners/actors/1.jpg'}]})
+        self.assertEqual(out['Writer'][0]['thumb'],
+                         'https://artworks.thetvdb.com/banners/v4/actor/'
+                         '270259/photo/6a8a.jpg')
+        self.assertEqual(out['Role'][0]['thumb'],
+                         'https://artworks.thetvdb.com/banners/actors/1.jpg')
+
     def test_episodes_carry_their_own_ids(self):
         from tvdb_provider import series
         ep = {'id': 349232, 'seriesId': 81189, 'seasonNumber': 1, 'number': 1,

@@ -295,14 +295,30 @@ def hint_year(hints):
 
 # ------------------------------------------------------------------- imagery
 
+ARTWORK_HOST = 'https://artworks.thetvdb.com'
+
+
+def _absolute(url):
+    """TheTVDB gives some images as a path on its artwork host
+    (personImgURL: "/banners/v4/actor/270259/photo/....jpg"). Plex fetches
+    images itself and, from PMS 1.43.5, only from public URLs, so a path
+    has to become a full URL."""
+    if url.startswith('/') and not url.startswith('//'):
+        return ARTWORK_HOST + url
+    if url.startswith('banners/'):
+        return '%s/%s' % (ARTWORK_HOST, url)
+    return url
+
+
 def _image_url(value):
-    """TheTVDB image fields are sometimes a URL, sometimes an object."""
+    """TheTVDB image fields are sometimes a URL, sometimes an object,
+    sometimes a path on its artwork host."""
     if isinstance(value, str) and value:
-        return value
+        return _absolute(value)
     if isinstance(value, dict):
         for key in ('image', 'url', 'fileName', 'thumbnail'):
             if isinstance(value.get(key), str) and value[key]:
-                return value[key]
+                return _absolute(value[key])
     return None
 
 
