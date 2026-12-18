@@ -77,13 +77,26 @@ def cache_clear():
 last_login_failure = {'kind': None}
 
 
+LOGIN_BACKOFF = 30
+
+
 def login(force=False):
     """Return a bearer token, logging in if needed.
 
     Raises nothing: a failure returns None so callers degrade to 'not
     found' rather than a 500, and the reason is logged.
+
+    After TheTVDB couldn't be reached, logins are not tried again for
+    LOGIN_BACKOFF seconds. Logins are one at a time, so with TheTVDB
+    hanging each waiting request used to sit out every timeout before it
+    (8 requests at 30 s: the last answered after 4 minutes, far past the
+    90 s Plex waits); now they answer 503 at once and Plex retries later.
     """
+    if not force and time.time() < _token.get('down_until', 0):
+        return None
     with _token_lock:
+        if not force and time.time() < _token.get('down_until', 0):
+            return None
         if (_token['value'] and not force
                 and time.time() - _token['at'] < config.token_ttl):
             return _token['value']
@@ -106,12 +119,14 @@ def login(force=False):
         except requests.RequestException as exc:
             log.error('login failed: %s', exc)
             last_login_failure['kind'] = 'unreachable'
+            _token['down_until'] = time.time() + LOGIN_BACKOFF
             return None
 
         if resp.status_code >= 500:
             log.error('login failed: TheTVDB answered HTTP %s',
                       resp.status_code)
             last_login_failure['kind'] = 'unreachable'
+            _token['down_until'] = time.time() + LOGIN_BACKOFF
             return None
 
         if resp.status_code != 200:
@@ -309,6 +324,32 @@ def search_remote_id(remote_id):
     """Exact lookup by an external id - a {tvdb-nnnnn} or IMDb hint."""
     data = get_json('search/remoteid/%s' % remote_id)
     return data if isinstance(data, list) else []
+
+
+def gone(path, params=None):
+    """Did TheTVDB answer 404 for this path, last time it was asked?
+
+    get_json answers None for every failure; only a 404 is remembered as
+    an absence, so this tells a deleted or merged record from an outage.
+    """
+    key = (path.lstrip('/'), tuple(sorted((params or {}).items())))
+    return _cache.get(key, config.cache_ttl) is NEGATIVE
+
+
+def series_gone(series_id):
+    """A series TheTVDB's search still lists but that no longer loads
+    (merged or deleted: 465973 for 483430, seen 2026)."""
+    if series_extended(series_id) or series(series_id):
+        return False
+    return gone('series/%s/extended' % series_id) and \
+        gone('series/%s' % series_id)
+
+
+def movie_gone(movie_id):
+    if movie_extended(movie_id) or movie(movie_id):
+        return False
+    return gone('movies/%s/extended' % movie_id) and \
+        gone('movies/%s' % movie_id)
 
 
 def series(series_id):

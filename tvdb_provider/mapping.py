@@ -237,22 +237,59 @@ def clean_title(text):
     return re.sub(r'\s{2,}', ' ', text).strip(' -')
 
 
+BRACKET_YEAR_RE = re.compile(r'[(\[]((?:19|20)\d{2})[)\]]')
+_RELEASE_TAG_RE = re.compile(
+    r'^(?:\d{3,4}p|4k|uhd|bluray|blu-ray|bdrip|brrip|web-?dl|webrip|web|'
+    r'hdtv|dvdrip|remux|hdr|x26[45]|h\.?26[45]|hevc|proper|repack|extended|'
+    r'unrated|remastered|s\d{1,2}e\d{1,3})$', re.I)
+
+
+def file_title_year(path):
+    """(title words, year) from a release-style file name, year or None.
+
+    The year is the last year-like word before the first release tag, so
+    Blade.Runner.2049.2017.1080p.mkv is "Blade Runner 2049" from 2017 and
+    1917.2019.mkv is "1917" from 2019; a name that is only a year
+    (1917.mkv) is a title with no year.
+    """
+    name = re.split(r'[\\/]', text_of(path))[-1]
+    name = re.sub(r'\.[A-Za-z0-9]{2,4}$', '', name)
+    words = [w for w in re.split(r'[\s._]+', name) if w]
+    for i, word in enumerate(words):
+        if i and _RELEASE_TAG_RE.match(word.strip('()[]')):
+            words = words[:i]
+            break
+    year = None
+    if len(words) > 1 and YEAR_RE.fullmatch(words[-1].strip('()[]')):
+        year = words.pop().strip('()[]')
+    return ' '.join(words), year
+
+
 def hint_year(hints):
+    """The year Plex sent, else one written in brackets in the title or
+    folder ("Firefly (2002)"), else a release-style file name's year.
+
+    A bare number in a title is part of it: "1923", "Blade Runner 2049",
+    "Space: 1999". Taking those as the year left 1923 unmatched (TheTVDB
+    has it as 2022) once only sure matches were applied.
+    """
     for key in YEAR_KEYS:
         found = YEAR_RE.search(text_of(hints.get(key)
                                        if hasattr(hints, 'get') else ''))
         if found:
             return found.group(1)
-    # Search the RAW title, not the cleaned one: clean_title strips
-    # '(2002)' on purpose, so cleaning first threw away the only year most
-    # folder names carry and every match went out without one.
+    # The RAW title, not the cleaned one: clean_title strips '(2002)' on
+    # purpose, and that is the only year most folder names carry.
     for keys in (TITLE_KEYS, FILE_KEYS):
         raw = text_of(hint(hints, keys))
         for pattern in (ID_HINT_RE, IMDB_HINT_RE, TMDB_HINT_RE):
             raw = pattern.sub(' ', raw)
-        found = YEAR_RE.search(raw)
+        found = BRACKET_YEAR_RE.search(raw)
         if found:
             return found.group(1)
+    raw = text_of(hint(hints, FILE_KEYS))
+    if raw:
+        return file_title_year(raw)[1]
     return None
 
 

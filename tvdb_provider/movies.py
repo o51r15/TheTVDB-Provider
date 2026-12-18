@@ -270,11 +270,6 @@ def movie_from_hints(hints, identifier):
     return None
 
 
-# Words that end a movie's title in a release file name.
-_FILE_STOP_RE = re.compile(
-    r'^(?:(?:19|20)\d{2}|\d{3,4}p|2160p|4k|uhd|bluray|blu-ray|bdrip|brrip|'
-    r'web-?dl|webrip|web|hdtv|dvdrip|remux|hdr|x26[45]|h\.?26[45]|hevc|'
-    r'proper|repack|extended|unrated|remastered)$', re.I)
 _FOLDER_YEAR_RE = re.compile(r'\((?:19|20)\d{2}\)')
 
 
@@ -283,20 +278,15 @@ def query_from_file(path):
 
     The movie's folder when it is named the usual way ("Blade Runner
     (1982)"), else the file name up to its year or first release tag:
-    Blade.Runner.1982.1080p.BluRay.mkv -> "Blade Runner".
+    Blade.Runner.1982.1080p.BluRay.mkv -> "Blade Runner",
+    Blade.Runner.2049.2017.1080p.mkv -> "Blade Runner 2049".
     """
     parts = [p for p in re.split(r'[\\/]', mapping.text_of(path)) if p]
     if not parts:
         return ''
     if len(parts) >= 2 and _FOLDER_YEAR_RE.search(parts[-2]):
         return mapping.clean_title(parts[-2])
-    name = re.sub(r'\.[A-Za-z0-9]{2,4}$', '', parts[-1])
-    words = []
-    for word in re.split(r'[\s._]+', name):
-        if words and _FILE_STOP_RE.match(word.strip('()[]')):
-            break
-        words.append(word)
-    return mapping.clean_title(' '.join(words))
+    return mapping.clean_title(mapping.file_title_year(parts[-1])[0])
 
 
 def _year_of(row):
@@ -304,139 +294,11 @@ def _year_of(row):
     return int(text) if text.isdigit() else None
 
 
-def _distance(row, year):
-    found = _year_of(row)
-    if not year or found is None:
-        return 99
-    return abs(found - int(year))
-
-
-def _named(row, wanted):
-    from .series import name_forms, row_names
-    return isinstance(row, dict) and bool(wanted) and \
-        any(wanted in name_forms(n) for n in row_names(row))
-
-
-def _own_name(row, wanted):
-    """Named so in its own name, not only a translation or alias."""
-    from .series import name_forms
-    return isinstance(row, dict) and bool(wanted) and \
-        wanted in name_forms(row.get('name'))
-
-
-def _year_bucket(row, year):
-    """0 within a year, 1 when TheTVDB has no year, 2 further out. A film
-    with no year on TheTVDB can still be the one; one four years off is
-    another film that shares the name (Ghost Game, 2024, has no year
-    there; a 2020 Thai film is also "Ghost Game" in English)."""
-    found = _year_of(row)
-    if not year:
-        return 0
-    if found is None:
-        return 1
-    return 0 if abs(found - int(year)) <= 1 else 2
-
-
-def _parts(query):
-    """The pieces of a long title, most specific first: "Star Wars:
-    Episode VII - The Force Awakens" -> The Force Awakens, then Star Wars
-    (an "Episode ..." or "Part ..." piece on its own is skipped). TheTVDB
-    has that film as "Star Wars: The Force Awakens" and finds nothing for
-    the full Plex title."""
-    pieces = [p.strip() for p in re.split(r'\s*:\s+|\s+[-\u2013\u2014]\s+',
-                                          query) if p.strip()]
-    if len(pieces) < 2:
-        return []
-    return [p for p in reversed(pieces)
-            if len(p) >= 3 and not re.match(r'^(episode|part|vol(ume)?)\b',
-                                            p, re.I)]
-
-
 def search(query, year=None):
-    """(movie search rows for a title, best first; the indexes of rows found
-    by searching a piece of the title, which count as named).
-
-    TheTVDB's year filter is exact, and a movie's year there is often a
-    year off from Plex's (House: Plex 1985, TheTVDB 1986; Parasite: 2020
-    against 2019 for its US release), while a fuzzy search for the title
-    still fills the page with other films from the asked year. So when
-    the asked year has no film of that name, the years either side are
-    tried, then no year at all. Films named exactly like the title come
-    first: within a year of it, then with no year on TheTVDB, then further
-    out; a film's own name ahead of a translation; TheTVDB's order after.
-
-    A long title that finds nothing at all is tried in pieces (the part
-    after a colon or dash first), keeping only films whose name contains
-    every piece and, with a year, are within a year of it.
-    """
-    from .series import _comparable
-    wanted = _comparable(query)
-    rows = tvdb.search(query, year=year, kind='movie') if year else \
-        tvdb.search(query, kind='movie')
-    if year and not any(_named(r, wanted) for r in rows):
-        near = []
-        for other in (int(year) - 1, int(year) + 1):
-            near += [r for r in tvdb.search(query, year=str(other),
-                                            kind='movie')
-                     if _named(r, wanted)]
-        if not near:
-            anyyear = tvdb.search(query, kind='movie')
-            # Also a film of that name with no year on TheTVDB, which no
-            # year search can find.
-            near = [r for r in anyyear
-                    if _named(r, wanted) and
-                    (_distance(r, year) <= 1 or _year_of(r) is None)]
-            if not near and not rows:
-                # Nothing from that year at all: a folder year that is
-                # simply wrong shouldn't cost the match.
-                near = anyyear
-        rows = near + rows
-    if not rows:
-        # TheTVDB finds nothing for some full titles that it does have:
-        # "The Girl Who Kicked the Hornet's Nest" gives no results, while
-        # "The Girl Who Kicked the Hornet's" finds exactly that film. So the
-        # last words are dropped, one at a time, and only a film whose name
-        # is the whole title counts.
-        words = query.split()
-        for cut in (1, 2, 3):
-            if len(words) - cut < 2:
-                break
-            rows = [r for r in tvdb.search(' '.join(words[:-cut]),
-                                           kind='movie')
-                    if _named(r, wanted)]
-            if rows:
-                break
-    trusted_ids = set()
-    if not rows:
-        pieces = _parts(query)
-        every = [_comparable(p) for p in pieces]
-        for piece in pieces:
-            # A film counts only if its name holds every piece: "Marine:
-            # Earning the Title" searched as "Marine" found Marine Life.
-            found = [r for r in tvdb.search(piece, kind='movie')
-                     if isinstance(r, dict) and all(
-                         w and w in _comparable(r.get('name'))
-                         for w in every) and
-                     (not year or _distance(r, year) <= 1)]
-            if found:
-                rows = found
-                trusted_ids = {id(r) for r in found}
-                break
-    seen, unique = set(), []
-    for row in rows:
-        key = mapping.text_of(row.get('tvdb_id') or row.get('id')) \
-            if isinstance(row, dict) else ''
-        if key and key not in seen:
-            seen.add(key)
-            unique.append(row)
-    order = {id(r): i for i, r in enumerate(unique)}
-    ranked = sorted(unique, key=lambda r: (
-        0 if _named(r, wanted) else 1,
-        _year_bucket(r, year),
-        0 if _own_name(r, wanted) else 1,
-        _distance(r, year),
-        order[id(r)]))
-    return ranked, {i for i, r in enumerate(ranked) if id(r) in trusted_ids}
+    """Movie search rows for a title, best first, and the indexes of rows
+    that count as named (series.title_search, movies only)."""
+    from .series import title_search
+    return title_search(query, year, kind='movie')
 
 
 def match(hints, identifier):

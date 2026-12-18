@@ -16,7 +16,9 @@ from unittest import mock
 
 # Defaults left alone so the TTL-tier assertions mean something; the
 # cache tests use their own Cache instance rather than the module's.
-os.environ.update({'TVDB_API_KEY': 'k'})
+# Episode people are on by default; tests that don't stub episode
+# records keep them off, and the people tests turn them on.
+os.environ.update({'TVDB_API_KEY': 'k', 'TVDB_EPISODE_PEOPLE': 'false'})
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..'))
 
@@ -1416,7 +1418,12 @@ class EpisodeOrderTest(unittest.TestCase):
             del tvdb.config.episode_people
         return eps, fetched
 
-    def test_season_list_has_no_people_by_default(self):
+    def test_episode_people_are_on_by_default(self):
+        cfg = reload_config(TVDB_EPISODE_PEOPLE=None)
+        self.assertTrue(cfg.config.episode_people)
+        reload_config(TVDB_EPISODE_PEOPLE='false')
+
+    def test_season_list_has_no_people_when_turned_off(self):
         eps, fetched = self.with_extended(False)
         self.assertEqual(fetched, [])
         self.assertNotIn('Director', eps[0])
@@ -3032,6 +3039,207 @@ class CacheFileTest(StoreTest.__base__):
             self.assertEqual(fh.read().count('#TVDB_CACHE_FILE='), 1)
 
 
+class ShowSearchTest(unittest.TestCase):
+    """Show title search: TheTVDB's search quirks, seen on a 2,101-show
+    library on 2026-12-18. Searches are scripted as (query, year) ->
+    rows, so each test shows what TheTVDB answered."""
+
+    def setUp(self):
+        from tvdb_provider import app as app_mod
+        self.answers, self.searched = {}, []
+
+        def search(query, year=None, kind='series'):
+            self.searched.append((query, year))
+            return [dict(r) for r in self.answers.get((query, year), [])]
+        self.dead = set()
+        for name, stub in (('login', lambda: True), ('search', search),
+                           ('search_remote_id', lambda rid: []),
+                           ('series_gone', lambda sid: str(sid) in self.dead)):
+            p = mock.patch.object(tvdb, name, stub)
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = app_mod.create_app().test_client()
+
+    @staticmethod
+    def row(tvdb_id, name, year):
+        return {'tvdb_id': str(tvdb_id), 'name': name, 'year': str(year)}
+
+    def match(self, title, year=None, manual=False):
+        hints = {'type': 2, 'title': title}
+        if year:
+            hints['year'] = year
+        if manual:
+            hints['manual'] = 1
+        resp = self.client.post('/tvdb/library/metadata/matches', json=hints)
+        return [(m['ratingKey'], m['score'])
+                for m in resp.get_json()['MediaContainer'].get('Metadata', [])]
+
+    def test_a_year_off_by_one_outranks_a_same_name_years_away(self):
+        # Avatar - The Last Airbender (2023): TheTVDB has the live-action
+        # show as 2024; its year search finds nothing; unfiltered, the
+        # 2005 cartoon comes first. Ranking by the exact year capped the
+        # 2024 show at 60 behind it.
+        self.answers[('Avatar - The Last Airbender', None)] = [
+            self.row(74852, 'Avatar: The Last Airbender', 2005),
+            self.row(385925, 'Avatar: The Last Airbender (2024)', 2024)]
+        got = self.match('Avatar - The Last Airbender', 2023)
+        self.assertEqual(got[0][0], 'show-385925')
+        self.assertEqual(got[0][1], 100)
+
+    def test_a_leading_article_is_searched_without_it(self):
+        # TheTVDB finds nothing for "The Fresh Prince of Bel-Air".
+        self.answers[('Fresh Prince of Bel-Air', None)] = [
+            self.row(76738, 'The Fresh Prince of Bel-Air', 1990)]
+        self.assertEqual(self.match('The Fresh Prince of Bel-Air'),
+                         [('show-76738', 100)])
+
+    def test_a_missing_article_still_names_the_show(self):
+        self.answers[('Fall Guy', None)] = [
+            self.row(71932, 'The Fall Guy', 1981),
+            self.row(1, 'Fall Guys', 2020)]
+        self.assertEqual(self.match('Fall Guy')[0], ('show-71932', 100))
+
+    def test_a_name_as_written_beats_one_with_an_article_added(self):
+        # Ghost Game (2024): TheTVDB has it with no year; "The Ghost Game"
+        # (2025) is another film. Neither is sure.
+        self.answers[('Ghost Game', '2024')] = [
+            self.row(368553, 'The Ghost Game', 2025)]
+        self.answers[('Ghost Game', None)] = [
+            self.row(368553, 'The Ghost Game', 2025),
+            {'tvdb_id': '368318', 'name': 'Ghost Game'}]
+        got = self.match('Ghost Game', 2024, manual=True)
+        self.assertEqual(got[0], ('show-368318', 75))
+        self.assertEqual(self.match('Ghost Game', 2024), [])
+
+    def test_an_ampersand_is_searched_as_a_space(self):
+        self.answers[('Sex Drugs Rock Roll', None)] = [
+            self.row(283345, 'Sex&Drugs&Rock&Roll', 2015)]
+        self.assertEqual(self.match('Sex&Drugs&Rock&Roll'),
+                         [('show-283345', 100)])
+
+    def test_an_ampersand_is_and(self):
+        self.answers[('Captain Caveman & Son', None)] = [
+            self.row(131301, 'Captain Caveman and Son', 1986)]
+        self.assertEqual(self.match('Captain Caveman & Son')[0],
+                         ('show-131301', 100))
+
+    def test_trailing_words_are_dropped_when_nothing_is_named(self):
+        self.answers[('Wait Till Your Father', None)] = [
+            self.row(77782, 'Wait Till Your Father Gets Home', 1972)]
+        self.assertEqual(self.match('Wait Till Your Father Gets Home')[0],
+                         ('show-77782', 100))
+        # ... but a shorter title found that way is not the show.
+        self.answers.clear()
+        self.answers[('Wait Till Your Father', None)] = [
+            self.row(5, 'Wait Till Your Father', 2001)]
+        self.assertEqual(self.match('Wait Till Your Father Gets Home'), [])
+
+    def test_a_title_that_is_a_number_is_not_a_year(self):
+        # "1923" (TheTVDB: 2022) was searched as year 1923 and scored 60.
+        self.answers[('1923', None)] = [self.row(416491, '1923', 2022)]
+        self.assertEqual(self.match('1923'), [('show-416491', 100)])
+        self.assertEqual(self.searched[0], ('1923', None))
+
+    def test_episodes_carry_their_own_ids(self):
+        from tvdb_provider import series
+        ep = {'id': 349232, 'seriesId': 81189, 'seasonNumber': 1, 'number': 1,
+              'name': 'Pilot', 'remoteIds': [{'id': 'tt0959621', 'type': 2},
+                                             {'id': '62085', 'type': 12}]}
+        item = series.episode_to_item(ep, 'tv.plex.agents.custom.tvdb',
+                                      'official')
+        self.assertEqual(item['Guid'], [{'id': 'imdb://tt0959621'},
+                                        {'id': 'tvdb://349232'}])
+        bare = series.episode_to_item(dict(ep, remoteIds=None),
+                                      'tv.plex.agents.custom.tvdb', 'official')
+        self.assertEqual(bare['Guid'], [{'id': 'tvdb://349232'}])
+
+    def test_an_entry_that_no_longer_loads_is_skipped(self):
+        # TheTVDB's search listed the merged 465973 first; it answers 404.
+        title = 'Smoking Behind the Supermarket with You'
+        self.answers[(title, '2026')] = [self.row(465973, title, 2026),
+                                         self.row(483430, title, 2026)]
+        self.dead.add('465973')
+        self.assertEqual(self.match(title, 2026), [('show-483430', 98)])
+        self.assertEqual([k for k, _ in self.match(title, 2026, manual=True)],
+                         ['show-483430'])
+
+    def test_an_exact_name_beats_one_with_a_tag(self):
+        self.answers[('Prison School', '2015')] = [
+            dict(self.row(300465, '監獄学園 プリズンスクール', 2015),
+                 translations={'eng': 'Prison School (MBS)',
+                               'fra': 'Prison School'},
+                 aliases=['Prison School']),
+            dict(self.row(293267, '監獄学園 プリズンスクール', 2015),
+                 translations={'eng': 'Prison School'})]
+        self.assertEqual(self.match('Prison School', 2015)[0],
+                         ('show-293267', 100))
+
+    def test_a_guess_is_still_not_applied(self):
+        self.answers[('Yellow Mirror', None)] = [
+            self.row(9, 'The Picture of Dorian Gray', 1984)]
+        self.assertEqual(self.match('Yellow Mirror'), [])
+        self.assertEqual(self.match('Yellow Mirror', manual=True)[0][1], 50)
+
+
+class IdentifierTest(unittest.TestCase):
+
+    def test_bad_or_shared_identifiers_are_named(self):
+        from tvdb_provider import app as app_mod
+        cfg = app_mod.config
+        with mock.patch.multiple(cfg, identifier='tv.plex.agents.custom.tvdb',
+                                 movies_identifier='tv.plex.agents.custom.tvdb.movies',
+                                 movies=True):
+            self.assertEqual(app_mod.identifier_problems(), [])
+        with mock.patch.multiple(cfg, identifier='com.me.tvdb',
+                                 movies_identifier='com.me.tvdb', movies=True):
+            problems = app_mod.identifier_problems()
+        self.assertEqual(len(problems), 3)
+        with mock.patch.multiple(cfg, identifier='tv.plex.agents.custom.my-tvdb',
+                                 movies=False):
+            self.assertEqual(len(app_mod.identifier_problems()), 1)
+
+
+class OutageTest(unittest.TestCase):
+    """TheTVDB unreachable: answer 503 quickly, never an empty success."""
+
+    def setUp(self):
+        import requests
+        self.posts = []
+        test = self
+
+        class Hanging(object):
+            def post(self, *a, **k):
+                test.posts.append(a)
+                raise requests.ConnectTimeout('timed out')
+
+            def get(self, *a, **k):
+                raise requests.ConnectTimeout('timed out')
+        for p in (mock.patch.object(tvdb, '_session', lambda: Hanging()),
+                  mock.patch.dict(tvdb._token, {'value': None, 'at': 0.0,
+                                                'down_until': 0})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_failed_login_is_not_retried_at_once(self):
+        self.assertIsNone(tvdb.login())
+        self.assertIsNone(tvdb.login())
+        self.assertIsNone(tvdb.login())
+        self.assertEqual(len(self.posts), 1)
+        with mock.patch.object(tvdb.time, 'time',
+                               lambda: tvdb._token['down_until'] + 1):
+            tvdb.login()
+        self.assertEqual(len(self.posts), 2)
+
+    def test_images_answer_503_not_an_empty_list(self):
+        from tvdb_provider import app as app_mod
+        client = app_mod.create_app().test_client()
+        self.assertEqual(
+            client.get('/tvdb/library/metadata/show-73739/images').status_code,
+            503)
+        self.assertEqual(client.post('/tvdb/library/metadata/matches', json={
+            'type': 2, 'title': 'Lost'}).status_code, 503)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
 
@@ -3633,17 +3841,20 @@ class PlexFallbackTest(unittest.TestCase):
     def setUp(self):
         from tvdb_provider import app as app_mod, plexmeta, series
         self.plexmeta = plexmeta
-        self.calls = []
+        self.calls, self.headers, self.post_params = [], [], []
         test = self
 
         class Session(object):
             def get(self, url, params=None, headers=None, timeout=None):
                 test.calls.append(('GET', url, dict(params or {})))
+                test.headers.append(dict(headers or {}))
                 return test.answer_get(url, params or {})
 
             def post(self, url, params=None, json=None, headers=None,
                      timeout=None):
                 test.calls.append(('POST', url, dict(json or {})))
+                test.headers.append(dict(headers or {}))
+                test.post_params.append(dict(params or {}))
                 return test.answer_post(json or {})
         patches = [
             mock.patch.object(plexmeta, '_session', Session()),
@@ -3654,6 +3865,8 @@ class PlexFallbackTest(unittest.TestCase):
             mock.patch.object(tvdb, 'search',
                               lambda q, year=None, kind='series': []),
             mock.patch.object(tvdb, 'search_remote_id', lambda rid: []),
+            mock.patch.object(tvdb, 'series_gone', lambda sid: False),
+            mock.patch.object(tvdb, 'movie_gone', lambda mid: False),
         ]
         for p in patches:
             p.start()
@@ -3787,8 +4000,9 @@ class PlexFallbackTest(unittest.TestCase):
         self.assertNotIn('librarySectionID', mc)
         self.assertEqual(mc['Metadata'][0]['ratingKey'],
                          'plex-' + self.MOVIE_KEY)
-        self.assertEqual(self.calls[0][2],
-                         {'X-Plex-Language': 'en-US', 'X-Plex-Token': 'tok'})
+        # The token goes in a header, never in the URL.
+        self.assertEqual(self.calls[0][2], {'X-Plex-Language': 'en-US'})
+        self.assertEqual(self.headers[0].get('X-Plex-Token'), 'tok')
 
     def test_children_keys_point_back_here(self):
         r = self.client.get('/tvdb/library/metadata/plex-%s/children'
@@ -3834,3 +4048,40 @@ class PlexFallbackTest(unittest.TestCase):
                          [('plex-' + self.MOVIE_KEY, 100)])
         self.assertEqual(self.post(type=1, title='The Matrix', year=1999,
                                    guid=guid), [])
+    def test_the_token_is_never_in_a_url_or_a_log_line(self):
+        import logging
+        import requests
+
+        class Broken(object):
+            def get(self, url, params=None, headers=None, timeout=None):
+                full = requests.Request('GET', url, params=params).prepare()
+                raise requests.ConnectionError('failed: %s' % full.url)
+
+            def post(self, url, params=None, json=None, headers=None,
+                     timeout=None):
+                full = requests.Request('POST', url, params=params).prepare()
+                raise requests.ConnectionError('failed: %s' % full.url)
+        with mock.patch.object(self.plexmeta, '_session', Broken()), \
+                self.assertLogs('tvdb_provider', level=logging.DEBUG) as logs:
+            self.assertEqual(self.plexmeta.get('/library/metadata/x',
+                                               {'X-Plex-Token': 'other'}),
+                             (503, None))
+            self.assertEqual(self.plexmeta.match(
+                {'type': 1, 'title': 'Yellow Mirror'}, self.MID), [])
+        text = '\n'.join(logs.output)
+        self.assertNotIn('tok', text.replace('Token', ''))
+        self.assertNotIn('other', text)
+
+    def test_a_refused_token_is_a_warning_once(self):
+        import logging
+        self.plexmeta._warned.clear()
+        self.answer_post = lambda body: self.Resp(401, {})
+        with self.assertLogs('tvdb_provider.plexmeta', level=logging.INFO) \
+                as logs:
+            self.plexmeta.match({'type': 1, 'title': 'A'}, self.MID)
+            self.plexmeta.match({'type': 1, 'title': 'B'}, self.MID)
+        warnings = [line for line in logs.output
+                    if line.startswith('WARNING')]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(self.post_params, [{}, {}])
+

@@ -20,6 +20,7 @@ movie-<movieId> keys.
 """
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 import unicodedata
 from datetime import date
 
@@ -551,6 +552,12 @@ def episode_to_item(ep, identifier, order, series=None, translations=None,
     if isinstance(absolute, int) and absolute > 0:
         item['absoluteIndex'] = absolute
 
+    # The episode's own ids (tvdb://, and imdb:// when the episode's full
+    # record is at hand) for Trakt, Kometa and the like.
+    guids = mapping.outside_guids(episode_id, ep, None)
+    if guids:
+        item['Guid'] = guids
+
     item.update(mapping.people_by_job(ep))
 
     art = episode_art(ep, item['title'])
@@ -623,17 +630,22 @@ def with_people(rows):
     """
     if not config.episode_people:
         return rows
-    out = []
-    for row in rows:
+
+    def one(row):
         if isinstance(row, dict) and row.get('id') is not None \
                 and 'characters' not in row:
             ext = tvdb.episode_extended(row['id'],
                                         ttl=config.episode_cache_ttl)
-            if isinstance(ext, dict) and \
-                    isinstance(ext.get('characters'), list):
-                row = dict(row, characters=ext['characters'])
-        out.append(row)
-    return out
+            if isinstance(ext, dict):
+                extra = {k: ext[k] for k in ('characters', 'remoteIds')
+                         if isinstance(ext.get(k), list)}
+                if extra:
+                    row = dict(row, **extra)
+        return row
+    # Eight at a time: a 60-episode season one by one took longer than
+    # Plex waits for an answer (about 90 seconds) on a cold cache.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(one, rows))
 
 
 def children_block(items):
@@ -754,21 +766,65 @@ def _comparable(text):
 
 
 TRAILING_TAG_RE = re.compile(r'\s*\([^()]*\)\s*$')
+LEADING_ARTICLE_RE = re.compile(r'^\s*(?:the|a|an)\s+', re.I)
+
+
+def _spellings(text):
+    """A name as written, without a leading "The"/"A"/"An", and with "&"
+    read as "and": Plex folders write "Fall Guy" and "Captain Caveman &
+    Son" for TheTVDB's "The Fall Guy" and "Captain Caveman and Son"."""
+    text = mapping.text_of(text)
+    anded = re.sub(r'\s*&\s*', ' and ', text)
+    return {text, anded, LEADING_ARTICLE_RE.sub('', text),
+            LEADING_ARTICLE_RE.sub('', anded)}
 
 
 def name_forms(text):
     """The comparable forms of a name: as it is, and without a trailing
     tag like "(2005)" or "(US)". TheTVDB adds those to tell shows with the
     same name apart ("Doctor Who (2005)", "Magic Knight Rayearth (2026)"),
-    while Plex usually has the bare title. The year is checked apart."""
-    text = mapping.text_of(text)
-    forms = {_comparable(text)}
-    bare = text
-    while TRAILING_TAG_RE.search(bare):
-        bare = TRAILING_TAG_RE.sub('', bare)
-        forms.add(_comparable(bare))
+    while Plex usually has the bare title. The year is checked apart.
+    Each also without a leading article and with "&" as "and"."""
+    forms = set()
+    for spelling in _spellings(text):
+        forms.add(_comparable(spelling))
+        bare = spelling
+        while TRAILING_TAG_RE.search(bare):
+            bare = TRAILING_TAG_RE.sub('', bare)
+            forms.add(_comparable(bare))
     forms.discard('')
     return forms
+
+
+def wanted_forms(query):
+    """The forms a query is looked for in (see name_forms): a set, empty
+    when the query has nothing comparable in it."""
+    out = {_comparable(s) for s in _spellings(query)}
+    out.discard('')
+    return out
+
+
+def is_named(wanted, name):
+    """Is `name` one of the names `wanted` (from wanted_forms) stands for?"""
+    return bool(wanted) and bool(wanted & name_forms(name))
+
+
+def _as_written(text):
+    """name_forms without the article and "&" spellings."""
+    text = mapping.text_of(text)
+    forms = {_comparable(text)}
+    while TRAILING_TAG_RE.search(text):
+        text = TRAILING_TAG_RE.sub('', text)
+        forms.add(_comparable(text))
+    forms.discard('')
+    return forms
+
+
+def named_as_written(query, name):
+    """Named exactly as the query is written, not only once a leading
+    article is added or dropped or "&" read as "and"."""
+    wanted = _as_written(query)
+    return bool(wanted) and bool(wanted & _as_written(name))
 
 
 def row_names(row):
@@ -781,23 +837,184 @@ def row_names(row):
     return [n for n in names if n]
 
 
+def year_bucket(row, year):
+    """0 within a year of the asked year (or no year asked), 1 when
+    TheTVDB has no year, 2 further out. The same lines match_scores
+    draws, so ranking never puts a row it scores lower ahead."""
+    if not year:
+        return 0
+    found = _row_year(row)
+    if found is None:
+        return 1
+    return 0 if abs(found - int(year)) <= 1 else 2
+
+
+def _year_distance(row, year):
+    found = _row_year(row)
+    if not year or found is None:
+        return 99
+    return abs(found - int(year))
+
+
+def _title_parts(query):
+    """The pieces of a long title, most specific first: "Star Wars:
+    Episode VII - The Force Awakens" -> The Force Awakens, then Star Wars
+    (an "Episode ..." or "Part ..." piece on its own is skipped). TheTVDB
+    has that film as "Star Wars: The Force Awakens" and finds nothing for
+    the full Plex title."""
+    pieces = [p.strip() for p in re.split(r'\s*:\s+|\s+[-\u2013\u2014]\s+',
+                                          query) if p.strip()]
+    if len(pieces) < 2:
+        return []
+    return [p for p in reversed(pieces)
+            if len(p) >= 3 and not re.match(r'^(episode|part|vol(ume)?)\b',
+                                            p, re.I)]
+
+
+def title_search(query, year=None, kind='series'):
+    """(search rows for a title, best first; the indexes of rows found by
+    searching a piece of the title, which count as named). Shows and
+    movies alike.
+
+    TheTVDB's year filter is exact, and a title's year there is often a
+    year off from Plex's (House: Plex 1985, TheTVDB 1986; a folder says
+    "Avatar - The Last Airbender (2023)" for TheTVDB's 2024 show), while a
+    fuzzy search for the title still fills the page with other titles
+    from the asked year. So when the asked year has nothing of that name,
+    the years either side are tried, then no year at all.
+
+    TheTVDB's search also misses titles it has: "The Fresh Prince of
+    Bel-Air" finds nothing where "Fresh Prince of Bel-Air" finds it, and
+    "The Girl Who Kicked the Hornet's Nest" nothing where "The Girl Who
+    Kicked the Hornet's" finds it. With still nothing named, the title is
+    searched without its leading article, then without its last one, two,
+    three words, and only a title whose name is the whole query counts.
+    A long title that finds nothing at all is tried in pieces (the part
+    after a colon or dash first), keeping only rows whose name contains
+    every piece and, with a year, are within a year of it.
+    """
+    wanted = wanted_forms(query)
+
+    def named(row):
+        return isinstance(row, dict) and \
+            any(is_named(wanted, n) for n in row_names(row))
+
+    def find(text, at=None):
+        rows = tvdb.search(text, year=at, kind=kind) if at else \
+            tvdb.search(text, kind=kind)
+        return [r for r in rows if isinstance(r, dict)]
+
+    def as_written(row):
+        return any(named_as_written(query, n) for n in row_names(row))
+
+    rows = find(query, year)
+    # Widened unless the asked year has a title named exactly so: one
+    # named only with an article added ("The Ghost Game" for "Ghost
+    # Game") may be another title.
+    if year and not any(as_written(r) for r in rows):
+        near = []
+        for other in (int(year) - 1, int(year) + 1):
+            near += [r for r in find(query, str(other)) if as_written(r)]
+        anyyear = find(query) if not near or not rows else []
+        if not near:
+            # Also a title of that name with no year on TheTVDB, which no
+            # year search can find.
+            near = [r for r in anyyear
+                    if named(r) and year_bucket(r, year) < 2]
+        # The rest of the unfiltered search after the asked year's rows:
+        # a title of that name further out still lists in Fix Match, and a
+        # folder year that is simply wrong doesn't cost the whole search.
+        rows = near + rows + anyyear
+    if not any(named(r) for r in rows):
+        variants = []
+        bare = LEADING_ARTICLE_RE.sub('', query)
+        if bare != query and len(bare) >= 3:
+            variants.append(bare)
+        if '&' in query:
+            # TheTVDB finds nothing for "Sex&Drugs&Rock&Roll" or with
+            # "and"; with spaces it finds the show.
+            variants += [re.sub(r'\s*&\s*', ' and ', query).strip(),
+                         re.sub(r'\s*&\s*', ' ', query).strip()]
+        words = query.split()
+        variants += [' '.join(words[:-cut]) for cut in (1, 2, 3)
+                     if len(words) - cut >= 2]
+        for text in variants:
+            found = [r for r in find(text) if named(r)]
+            if found:
+                rows = found + rows
+                break
+    trusted_ids = set()
+    if not rows:
+        pieces = _title_parts(query)
+        every = [_comparable(p) for p in pieces]
+        for piece in pieces:
+            # A title counts only if its name holds every piece: "Marine:
+            # Earning the Title" searched as "Marine" found Marine Life.
+            found = [r for r in find(piece)
+                     if all(w and w in _comparable(r.get('name'))
+                            for w in every) and
+                     (not year or _year_distance(r, year) <= 1)]
+            if found:
+                rows = found
+                trusted_ids = {id(r) for r in found}
+                break
+    seen, unique = set(), []
+    for row in rows:
+        key = mapping.text_of(row.get('tvdb_id') or row.get('id'))
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(row)
+    ranked = rank_by_title(unique, query, year)
+    return ranked, {i for i, r in enumerate(ranked) if id(r) in trusted_ids}
+
+
 def rank_by_title(rows, query, year):
     """Search rows with the ones named like the query first.
 
     TheTVDB ranks by popularity, so "Magic Knight Rayearth" comes back
     with the 1997 OVA "Rayearth" ahead of both series of that name, and
-    Plex's automatic match takes the top result. Exact names come first,
-    those with the right year ahead of the rest; otherwise TheTVDB's
-    order is kept.
+    Plex's automatic match takes the top result. Named rows first; among
+    them within a year of the asked year, then with no year, then further
+    out (match_scores' lines; ranking by the exact year only put
+    "Avatar: The Last Airbender" (2005) ahead of the 2024 show a folder
+    called "(2023)" meant, and capped the right one at 60); a row's own
+    name ahead of a translation or alias; the nearer year; otherwise
+    TheTVDB's order.
     """
-    wanted = _comparable(query)
+    wanted = wanted_forms(query)
+    rows = [r for r in rows if isinstance(r, dict)]
+    order = {id(r): i for i, r in enumerate(rows)}
+    try:
+        languages = locale.request_languages()
+    except RuntimeError:     # outside a request
+        languages = []
+
+    # Named as written before named only through an article or "&", at
+    # the same year line or the next: "Ghost Game" (2024) is TheTVDB's
+    # undated "Ghost Game", not "The Ghost Game" (2025).
+    tiers = {(True, 0): 0, (True, 1): 1, (False, 0): 2, (False, 1): 3,
+             (True, 2): 4, (False, 2): 5}
 
     def rank(row):
-        named = bool(wanted) and isinstance(row, dict) and \
-            any(wanted in name_forms(n) for n in row_names(row))
-        right_year = bool(year) and isinstance(row, dict) and \
-            mapping.text_of(row.get('year')) == year
-        return (0 if named else 1, 0 if right_year else 1)
+        names = row_names(row)
+        named = any(is_named(wanted, n) for n in names)
+        written = any(named_as_written(query, n) for n in names)
+        # "Prison School" is TheTVDB's main series; "Prison School (MBS)"
+        # only matches once its tag is dropped, and came first.
+        # Its own name or its name in the library's languages, not a
+        # translation into another one or an alias: both Prison School
+        # series are named in Japanese, the main one is "Prison School" in
+        # English, the MBS one only in French and as an alias.
+        own = [row.get('name')]
+        tr = row.get('translations')
+        if isinstance(tr, dict):
+            own += [tr.get(lang) for lang in languages]
+        exact = bool(_comparable(query)) and any(
+            _comparable(n) == _comparable(query) for n in own if n)
+        return (0 if named else 1, tiers[(written, year_bucket(row, year))],
+                0 if is_named(wanted, row.get('name')) else 1,
+                0 if exact else 1,
+                _year_distance(row, year), order[id(row)])
     return sorted(rows, key=rank)
 
 
@@ -827,12 +1044,12 @@ def match_scores(rows, query, year=None, trusted=()):
     Anything else is a guess: 50 and down. `trusted` holds the index of
     rows a narrower search already vouched for; they count as named.
     """
-    wanted = _comparable(query)
+    wanted = wanted_forms(query)
     out, last, seen = [], SCORE_SURE, {}
     for i, row in enumerate(rows):
         named = i in trusted or (
-            isinstance(row, dict) and bool(wanted) and
-            any(wanted in name_forms(n) for n in row_names(row)))
+            isinstance(row, dict) and
+            any(is_named(wanted, n) for n in row_names(row)))
         found = _row_year(row)
         if not named:
             base, floor = SCORE_GUESS, 1
@@ -881,11 +1098,42 @@ def fits_hints(names, found_year, hints):
     year = mapping.hint_year(hints)
     if year and found_year:
         return abs(int(found_year) - int(year)) <= 1
-    query = _comparable(mapping.clean_title(
+    query = wanted_forms(mapping.clean_title(
         mapping.hint(hints, mapping.TITLE_KEYS)))
     if not query:
         return True
-    return any(query in name_forms(n) for n in names)
+    return any(is_named(query, n) for n in names)
+
+
+def without_dead(items, gone, manual):
+    """Match results without entries TheTVDB lists but can't load.
+
+    TheTVDB's search still returns some merged or deleted entries, and
+    loading one answers 404: "Smoking Behind the Supermarket with You"
+    (2026) found the dead 465973 at 100 and the live 483430 at 98, so
+    Plex applied a match it could never load. Automatic: the sure
+    results are checked in order until one loads (Plex loads it next
+    anyway, so the call is cached, not wasted). Fix Match: the top five.
+    Only a 404 drops one; an outage keeps every result.
+    """
+    out, checked = [], 0
+    limit = 5 if manual else None
+    for item in items:
+        key = mapping.text_of(item.get('ratingKey'))
+        found = re.search(r'(\d+)', key)
+        sure = item.get('score', 0) >= SCORE_FLOOR
+        check = found and (sure or manual) and \
+            (limit is None or checked < limit) and \
+            not key.startswith(plexmeta.PREFIX)
+        if check:
+            checked += 1
+            if gone(found.group(1)):
+                log.info('dropping %s: TheTVDB lists it but answers 404', key)
+                continue
+            if not manual and sure:
+                limit = 0
+        out.append(item)
+    return out
 
 
 def for_request(items, hints):
@@ -1099,15 +1347,10 @@ def make_tv_provider(name, identifier, title, media='tv'):
             return []
 
         year = mapping.hint_year(hints)
-        results = tvdb.search(query, year=year)
-        if not results and year:
-            # A wrong year in a folder name should not cost the match.
-            results = tvdb.search(query)
-        results = rank_by_title(results, query, year)
+        results, trusted = title_search(query, year)
 
         languages = locale.request_languages()
-        results = [r for r in results if isinstance(r, dict)]
-        scores = match_scores(results, query, year)
+        scores = match_scores(results, query, year, trusted)
         items = []
         for idx, row in enumerate(results):
             series_id = row.get('tvdb_id') or row.get('id')
@@ -1140,7 +1383,8 @@ def make_tv_provider(name, identifier, title, media='tv'):
                 item['thumb'] = thumb
             items.append(item)
 
-        return for_request(items, hints)
+        return for_request(without_dead(items, tvdb.series_gone,
+                                        truthy(hints.get('manual'))), hints)
 
     def series_from_title(hints):
         """The show a season belongs to, by searching its title.
@@ -1170,7 +1414,7 @@ def make_tv_provider(name, identifier, title, media='tv'):
         if not raw:
             raw = folder
         query = mapping.clean_title(raw)
-        wanted = _comparable(query)
+        wanted = wanted_forms(query)
         if not query or not wanted:
             return None
         # A year in the title or folder only counts in brackets, the way
@@ -1193,10 +1437,10 @@ def make_tv_provider(name, identifier, title, media='tv'):
                 found = found.split('-')[-1]
                 if not found.isdigit():
                     continue
-                if any(wanted in name_forms(n) for n in row_names(row)) and \
+                if any(is_named(wanted, n) for n in row_names(row)) and \
                         found not in [f for f, _ in named]:
                     named.append((found, mapping.text_of(row.get('year'))))
-                    if wanted in name_forms(row.get('name')):
+                    if is_named(wanted, row.get('name')):
                         own_name.append(found)
             return named, own_name
 
@@ -1386,8 +1630,11 @@ def make_tv_provider(name, identifier, title, media='tv'):
             return unavailable()
 
         if mtype in (movies.MOVIE, SHOW):
+            manual = truthy(hints.get('manual'))
             if mtype == movies.MOVIE:
-                items = for_request(movies.match(hints, identifier), hints)
+                items = for_request(without_dead(
+                    movies.match(hints, identifier), tvdb.movie_gone,
+                    manual), hints)
             else:
                 items = match_show(hints)
             # Fix Match only, and only when TheTVDB has no sure match: a
@@ -1639,6 +1886,10 @@ def make_tv_provider(name, identifier, title, media='tv'):
         kind, ident, season_no, key_order = parse_key(rating_key)
         if kind is None and not movie_id:
             return jsonify({'error': 'unrecognised rating key'}), 404
+        # TheTVDB unreachable is not "no artwork": an empty answer could
+        # be taken as final, a 503 is tried again.
+        if upstream_down():
+            return unavailable()
 
         art = []
         if movie_id:

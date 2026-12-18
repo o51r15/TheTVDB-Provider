@@ -19,9 +19,11 @@ and every key and guid in Plex's answers is rewritten to point back here
 list) are kept as Plex sends them.
 
 Automatic matches never use Plex: only what you pick in Fix Match.
-Plex's service wants the token for every request. Without it, items
-matched to Plex earlier answer 503, which Plex retries, keeping the data
-it already has.
+Plex's service wants the token for its match search only; metadata and
+images answer without one (checked 2026-12-18). So items matched to Plex
+earlier keep their data with no token or with TVDB_PLEX_FALLBACK=false;
+those settings only stop Plex's results being offered in Fix Match.
+The token is sent as a header and never appears in a URL or a log line.
 """
 import logging
 import re
@@ -51,6 +53,15 @@ MATCH_FIELDS = ('type', 'title', 'year', 'index', 'parentIndex', 'manual',
                 'language')
 
 _session = requests.Session()
+_warned = set()
+
+
+def _note_status(status):
+    """Say once, as a warning, that Plex refused the token."""
+    if status in (401, 403) and status not in _warned:
+        _warned.add(status)
+        log.warning('Plex refused PLEX_TOKEN (%s): Fix Match will list no '
+                    'Plex results until it is replaced', status)
 
 
 def searchable():
@@ -103,11 +114,19 @@ def rewrite(value, identifier):
     return out
 
 
-def _params(args=None):
-    params = dict(args or {})
+def _headers():
+    """The token goes in a header, never the URL: requests puts the URL,
+    query string and all, in its error messages, and those are logged."""
+    headers = {'Accept': 'application/json'}
     if config.plex_token:
-        params['X-Plex-Token'] = config.plex_token
-    return params
+        headers['X-Plex-Token'] = config.plex_token
+    return headers
+
+
+def _params(args=None):
+    """Query arguments to pass on, without any token."""
+    return {k: v for k, v in (args or {}).items()
+            if k.lower() != 'x-plex-token'}
 
 
 def _url(path):
@@ -118,12 +137,12 @@ def get(path, args=None):
     """GET a path of Plex's service -> (status, JSON or None)."""
     try:
         resp = _session.get(_url(path), params=_params(args),
-                            headers={'Accept': 'application/json'},
-                            timeout=config.timeout)
+                            headers=_headers(), timeout=config.timeout)
     except requests.RequestException as err:
         log.warning('Plex metadata %s failed: %s', path, err)
         return 503, None
     if resp.status_code != 200:
+        _note_status(resp.status_code)
         log.info('Plex metadata %s answered %s', path, resp.status_code)
         return resp.status_code, None
     try:
@@ -151,13 +170,13 @@ def match(hints, identifier):
         return []
     try:
         resp = _session.post(_url('/library/metadata/matches'),
-                             params=_params(), json=body,
-                             headers={'Accept': 'application/json'},
+                             json=body, headers=_headers(),
                              timeout=config.timeout)
     except requests.RequestException as err:
         log.warning('Plex metadata match failed: %s', err)
         return []
     if resp.status_code != 200:
+        _note_status(resp.status_code)
         log.info('Plex metadata match answered %s', resp.status_code)
         return []
     try:

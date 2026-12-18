@@ -14,6 +14,7 @@ Implements the provider contract documented at
 https://developer.plex.tv/pms/  (API Info -> Metadata Providers).
 """
 import logging
+import re
 
 from flask import Flask, jsonify
 
@@ -24,6 +25,30 @@ log = logging.getLogger(__name__)
 
 PATH = '/tvdb'
 MOVIES_PATH = '/tvdb/movies'
+
+
+IDENTIFIER_RE = re.compile(r'^tv\.plex\.agents\.custom\.[A-Za-z0-9.]+$')
+
+
+def identifier_problems():
+    """What's wrong with the identifiers, as log lines; [] when nothing.
+
+    Plex takes a provider with a malformed identifier without complaint
+    and then fails every match ("Invalid metadata type (-1)" in its log,
+    nothing in the library), which is hard to trace back to the setting.
+    """
+    out = []
+    names = [('TVDB_IDENTIFIER', config.identifier)]
+    if config.movies:
+        names.append(('TVDB_MOVIES_IDENTIFIER', config.movies_identifier))
+    for setting, value in names:
+        if not IDENTIFIER_RE.match(value or ''):
+            out.append('%s=%r: Plex needs tv.plex.agents.custom. followed by '
+                       'letters, numbers and dots only' % (setting, value))
+    if config.movies and config.identifier == config.movies_identifier:
+        out.append('TVDB_IDENTIFIER and TVDB_MOVIES_IDENTIFIER are the same; '
+                   'shows and movies need one each')
+    return out
 
 
 def create_app():
@@ -131,6 +156,8 @@ def create_app():
         log.error('TVDB_CACHE_FILE is set but not in use, so the cache is '
                   'in memory only: %s', store.error)
 
+    for problem in identifier_problems():
+        log.error(problem)
     log.info('provider %s registered at %s', config.identifier, PATH)
     if config.movies:
         log.info('provider %s registered at %s', config.movies_identifier,
