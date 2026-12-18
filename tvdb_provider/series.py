@@ -25,7 +25,7 @@ from datetime import date
 from flask import Blueprint, jsonify, request
 
 from .config import config, truthy
-from . import fanart, locale, mapping, movies, tvdb
+from . import fanart, locale, mapping, movies, plexmeta, tvdb
 
 log = logging.getLogger(__name__)
 
@@ -1071,13 +1071,13 @@ def make_tv_provider(name, identifier, title):
             item = series_to_show(base, identifier, extended, translations,
                                   order)
             item['score'] = 100
-            return box([item])
+            return [item]
 
         query = mapping.clean_title(mapping.hint(hints, mapping.TITLE_KEYS))
         if not query and config.match_by_filename:
             query = mapping.clean_title(mapping.hint(hints, mapping.FILE_KEYS))
         if not query:
-            return box([])
+            return []
 
         year = mapping.hint_year(hints)
         results = tvdb.search(query, year=year)
@@ -1121,14 +1121,7 @@ def make_tv_provider(name, identifier, title):
                 item['thumb'] = thumb
             items.append(item)
 
-        start, size = paging()
-        # Truncate to the automatic-match cap BEFORE paging and report the
-        # true size. Truncating to the page size first made every page
-        # after the first empty while totalSize reported the truncated
-        # count.
-        items = for_request(items, hints)
-        total = len(items)
-        return box(items[start:start + size], offset=start, total=total)
+        return for_request(items, hints)
 
     def series_from_title(hints):
         """The show a season belongs to, by searching its title.
@@ -1306,6 +1299,44 @@ def make_tv_provider(name, identifier, title):
         item['score'] = 100
         return box([item])
 
+    def plex_rematch(hints):
+        """An item already matched to Plex's data, matched again by its
+        guid, or None. Only if Plex's item fits the item being matched:
+        ids left on an item are what brought a wrong match back before."""
+        for value in mapping.hint_guids(hints):
+            key = plexmeta.own_guid_key(value, identifier)
+            if not key:
+                continue
+            status, data = plexmeta.get('/library/metadata/%s' % key)
+            found = ((data or {}).get('MediaContainer') or {}).get(
+                'Metadata') or []
+            if status != 200 or not found:
+                return None
+            item = plexmeta.rewrite(found[0], identifier)
+            names = [mapping.text_of(item.get(f))
+                     for f in ('title', 'originalTitle') if item.get(f)]
+            if not fits_hints(names, item.get('year'), hints):
+                return None
+            item['score'] = 100
+            return [item]
+        return None
+
+    def plex_proxy(key, tail=''):
+        """One of our plex- items, answered from Plex's metadata."""
+        args = {k: v for k, v in request.args.items()
+                if k != 'X-Plex-Token'}
+        status, data = plexmeta.get('/library/metadata/%s%s' % (key, tail),
+                                    args)
+        if status == 401 and tail in ('/images', '/extras'):
+            # Plex's service wants a token for these; without one, nothing
+            # to add rather than an error Plex retries.
+            return box([], total=0)
+        if status == 404:
+            return not_found()
+        if status != 200 or not isinstance(data, dict):
+            return jsonify({'error': 'Plex metadata unavailable'}), 503
+        return jsonify(plexmeta.rewrite(data, identifier))
+
     @bp.route('/library/metadata/matches', methods=['POST'])
     def matches():
         hints = request.get_json(silent=True) or {}
@@ -1313,23 +1344,43 @@ def make_tv_provider(name, identifier, title):
             hints = request.form.to_dict() or request.args.to_dict()
         log.debug('[%s] match hints: %s', name, hints)
 
-        if upstream_down():
-            return unavailable()
-
         try:
             mtype = int(hints.get('type') or 0)
         except (TypeError, ValueError):
             mtype = 0
 
-        if mtype == movies.MOVIE:
-            if not config.movies:
-                return box([])
-            items = for_request(movies.match(hints, identifier), hints)
+        # Seasons and episodes of a show matched through Plex come from
+        # Plex, which needs nothing from TheTVDB.
+        if mtype in (SEASON, EPISODE):
+            from_plex = plexmeta.season_or_episode(hints, identifier)
+            if from_plex is not None:
+                return box(from_plex)
+        if mtype in (movies.MOVIE, SHOW):
+            again = plex_rematch(hints)
+            if again is not None:
+                return box(again)
+
+        if upstream_down():
+            return unavailable()
+
+        if mtype in (movies.MOVIE, SHOW):
+            if mtype == movies.MOVIE:
+                if not config.movies:
+                    return box([])
+                items = for_request(movies.match(hints, identifier), hints)
+            else:
+                items = match_show(hints)
+            # Fix Match only: Plex's own results after TheTVDB's, for the
+            # titles TheTVDB doesn't have.
+            if truthy(hints.get('manual')):
+                items = items + plexmeta.fix_match_items(hints, identifier,
+                                                         items)
+                items.sort(key=lambda i: -i.get('score', 0))
+            # Paged after the automatic-match cap, with the true size: cut
+            # to the page first, every page after the first came back empty.
             start, size = paging()
             return box(items[start:start + size], offset=start,
                        total=len(items))
-        if mtype == SHOW:
-            return match_show(hints)
         if mtype == SEASON:
             return match_season(hints)
         if mtype == EPISODE:
@@ -1340,6 +1391,9 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>', methods=['GET'])
     def metadata(rating_key):
+        key = plexmeta.plex_key(rating_key)
+        if key:
+            return plex_proxy(key)
         movie_id = movies.parse_key(rating_key)
         if movie_id:
             if not config.movies:
@@ -1443,6 +1497,8 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/children', methods=['GET'])
     def children(rating_key):
+        if plexmeta.plex_key(rating_key):
+            return plex_proxy(plexmeta.plex_key(rating_key), '/children')
         if movies.parse_key(rating_key):
             # A movie has nothing under it.
             return box([], total=0)
@@ -1501,6 +1557,9 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/grandchildren', methods=['GET'])
     def grandchildren(rating_key):
+        if plexmeta.plex_key(rating_key):
+            return plex_proxy(plexmeta.plex_key(rating_key),
+                              '/grandchildren')
         if movies.parse_key(rating_key):
             return box([], total=0)
         kind, ident, _, _ = parse_key(rating_key)
@@ -1529,17 +1588,21 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/extras', methods=['GET'])
     def extras(rating_key):
+        if plexmeta.plex_key(rating_key):
+            return plex_proxy(plexmeta.plex_key(rating_key), '/extras')
         # Plex asks every show for extras; an empty container beats a 404.
         return box([], total=0)
 
     @bp.route('/library/metadata/<rating_key>/images', methods=['GET'])
     def images(rating_key):
-        """Artwork for an item.
+        """Artwork for an item. Items matched to Plex's data get Plex's.
 
         Plex asks for this on every show and retries hard on a 404 - eight
         times in a row for one series in the first test library - so it
         answers a container even when there is no art to give.
         """
+        if plexmeta.plex_key(rating_key):
+            return plex_proxy(plexmeta.plex_key(rating_key), '/images')
         movie_id = movies.parse_key(rating_key)
         kind, ident, season_no, key_order = parse_key(rating_key)
         if kind is None and not movie_id:

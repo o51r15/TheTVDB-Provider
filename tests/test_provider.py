@@ -3591,3 +3591,213 @@ class MovieTest(unittest.TestCase):
                 mock.patch.object(fanart.config, 'fanart_api_key', 'k'):
             self.movie()
         self.assertEqual(calls, ['movies/603', 'movies/tt0133093'])
+
+
+class PlexFallbackTest(unittest.TestCase):
+    """Fix Match can pick Plex's own data for titles TheTVDB doesn't have,
+    and such an item is then served through this provider."""
+
+    ID = 'tv.plex.agents.custom.tvdb'
+    MOVIE_KEY = '6a556817f2b72cb524f83c4c'
+    SHOW_KEY = '5d9c086c7d06d9001ffd27aa'
+    SEASON_KEY = '5d9c09de08fddd001f2afb4c'
+    EP_KEY = '5d9c127e4eefaa001f6449c2'
+
+    class Resp(object):
+        def __init__(self, status, body):
+            self.status_code, self.body = status, body
+
+        def json(self):
+            return self.body
+
+    def setUp(self):
+        from tvdb_provider import app as app_mod, plexmeta, series
+        self.plexmeta = plexmeta
+        self.calls = []
+        test = self
+
+        class Session(object):
+            def get(self, url, params=None, headers=None, timeout=None):
+                test.calls.append(('GET', url, dict(params or {})))
+                return test.answer_get(url, params or {})
+
+            def post(self, url, params=None, json=None, headers=None,
+                     timeout=None):
+                test.calls.append(('POST', url, dict(json or {})))
+                return test.answer_post(json or {})
+        patches = [
+            mock.patch.object(plexmeta, '_session', Session()),
+            mock.patch.multiple(series.config, plex_token='tok',
+                                plex_fallback=True, movies=True,
+                                match_by_id_hint=True),
+            mock.patch.object(tvdb, 'login', lambda: True),
+            mock.patch.object(tvdb, 'search',
+                              lambda q, year=None, kind='series': []),
+            mock.patch.object(tvdb, 'search_remote_id', lambda rid: []),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = app_mod.create_app().test_client()
+
+    def movie(self):
+        return {'ratingKey': self.MOVIE_KEY, 'type': 'movie',
+                'key': '/library/metadata/%s' % self.MOVIE_KEY,
+                'guid': 'plex://movie/%s' % self.MOVIE_KEY,
+                'title': 'Yellow Mirror', 'year': 2026, 'summary': 'Homer.',
+                'Guid': [{'id': 'tmdb://1729723'}],
+                'Similar': [{'tag': 'x'}], 'userState': True}
+
+    def answer_post(self, body):
+        if body.get('type') == 1 and body.get('title') == 'Yellow Mirror':
+            return self.Resp(200, {'MediaContainer': {
+                'identifier': 'tv.plex.provider.metadata',
+                'Metadata': [self.movie()]}})
+        if body.get('type') == 3:
+            return self.Resp(200, {'MediaContainer': {'Metadata': [{
+                'ratingKey': self.SEASON_KEY, 'type': 'season', 'index': 1,
+                'guid': 'plex://season/%s' % self.SEASON_KEY,
+                'parentRatingKey': self.SHOW_KEY,
+                'parentKey': '/library/metadata/%s' % self.SHOW_KEY,
+                'parentGuid': 'plex://show/%s' % self.SHOW_KEY,
+                'Children': {'size': 1, 'Metadata': [{
+                    'ratingKey': self.EP_KEY, 'type': 'episode',
+                    'guid': 'plex://episode/%s' % self.EP_KEY,
+                    'parentRatingKey': self.SEASON_KEY,
+                    'grandparentRatingKey': self.SHOW_KEY,
+                    'grandparentKey': '/library/metadata/%s' % self.SHOW_KEY,
+                    'index': 1, 'title': 'The Train Job'}]}}]}})
+        return self.Resp(200, {'MediaContainer': {'Metadata': []}})
+
+    def answer_get(self, url, params):
+        if url.endswith('/library/metadata/%s' % self.MOVIE_KEY):
+            return self.Resp(200, {'MediaContainer': {
+                'identifier': 'tv.plex.provider.metadata',
+                'librarySectionID': 'home', 'Metadata': [self.movie()]}})
+        if url.endswith('/images') and 'X-Plex-Token' not in params:
+            return self.Resp(401, {})
+        if url.endswith('/children'):
+            return self.Resp(200, {'MediaContainer': {'size': 1, 'Metadata': [
+                {'ratingKey': self.SEASON_KEY,
+                 'key': '/library/metadata/%s/children' % self.SEASON_KEY,
+                 'parentRatingKey': self.SHOW_KEY}]}})
+        return self.Resp(404, {})
+
+    def post(self, **hints):
+        r = self.client.post('/tvdb/library/metadata/matches', json=hints)
+        self.assertEqual(r.status_code, 200)
+        return r.get_json()['MediaContainer']['Metadata']
+
+    def test_fix_match_lists_plex_results_after_tvdbs(self):
+        found = self.post(type=1, title='Yellow Mirror', year=2026, manual=1)
+        self.assertEqual(len(found), 1)
+        m = found[0]
+        self.assertEqual(m['ratingKey'], 'plex-' + self.MOVIE_KEY)
+        self.assertEqual(m['guid'], '%s://movie/plex-%s'
+                         % (self.ID, self.MOVIE_KEY))
+        self.assertEqual(m['key'], '/library/metadata/plex-' + self.MOVIE_KEY)
+        self.assertTrue(m['summary'].startswith('[From Plex]'))
+        self.assertEqual(m['score'], 81)
+        self.assertNotIn('Similar', m)
+        self.assertEqual(m['Guid'], [{'id': 'tmdb://1729723'}])
+        body = [c for c in self.calls if c[0] == 'POST'][0][2]
+        self.assertEqual(body, {'type': 1, 'title': 'Yellow Mirror',
+                                'year': 2026, 'manual': 1})
+
+    def test_plex_named_result_lists_above_tvdbs_guess(self):
+        # Seen live: TheTVDB's 1984 guess (50) above Plex's exact "Yellow
+        # Mirror" (2026).
+        rows = [{'tvdb_id': '205411', 'name': 'Dorian Gray', 'year': '1984'}]
+        with mock.patch.object(tvdb, 'search',
+                               lambda q, year=None, kind='series': rows):
+            found = self.post(type=1, title='Yellow Mirror', year=2026,
+                              manual=1)
+        self.assertEqual([(m['ratingKey'], m['score']) for m in found],
+                         [('plex-' + self.MOVIE_KEY, 81), ('movie-205411', 50)])
+
+    def test_a_sure_tvdb_match_stays_above_plex(self):
+        rows = [{'tvdb_id': '9', 'name': 'Yellow Mirror', 'year': '2026'}]
+        with mock.patch.object(tvdb, 'search',
+                               lambda q, year=None, kind='series': rows):
+            found = self.post(type=1, title='Yellow Mirror', year=2026,
+                              manual=1)
+        self.assertEqual([m['ratingKey'] for m in found],
+                         ['movie-9', 'plex-' + self.MOVIE_KEY])
+        self.assertGreater(found[0]['score'], found[1]['score'])
+
+    def test_automatic_match_never_uses_plex(self):
+        self.assertEqual(self.post(type=1, title='Yellow Mirror',
+                                   year=2026), [])
+        self.assertEqual(self.calls, [])
+
+    def test_leftover_ids_are_not_sent_to_plex(self):
+        self.post(type=1, title='Yellow Mirror', year=2026, manual=1,
+                  guid='imdb://tt0087167')
+        body = [c for c in self.calls if c[0] == 'POST'][0][2]
+        self.assertNotIn('guid', body)
+
+    def test_no_token_no_plex_results(self):
+        with mock.patch.object(self.plexmeta.config, 'plex_token', ''):
+            self.assertEqual(self.post(type=1, title='Yellow Mirror',
+                                       year=2026, manual=1), [])
+        with mock.patch.object(self.plexmeta.config, 'plex_fallback', False):
+            self.assertEqual(self.post(type=1, title='Yellow Mirror',
+                                       year=2026, manual=1), [])
+        self.assertEqual(self.calls, [])
+
+    def test_a_plex_item_is_served_from_plex(self):
+        r = self.client.get('/tvdb/library/metadata/plex-%s?X-Plex-Language='
+                            'en-US' % self.MOVIE_KEY)
+        self.assertEqual(r.status_code, 200)
+        mc = r.get_json()['MediaContainer']
+        self.assertEqual(mc['identifier'], self.ID)
+        self.assertNotIn('librarySectionID', mc)
+        self.assertEqual(mc['Metadata'][0]['ratingKey'],
+                         'plex-' + self.MOVIE_KEY)
+        self.assertEqual(self.calls[0][2],
+                         {'X-Plex-Language': 'en-US', 'X-Plex-Token': 'tok'})
+
+    def test_children_keys_point_back_here(self):
+        r = self.client.get('/tvdb/library/metadata/plex-%s/children'
+                            % self.SHOW_KEY)
+        season = r.get_json()['MediaContainer']['Metadata'][0]
+        self.assertEqual(season['ratingKey'], 'plex-' + self.SEASON_KEY)
+        self.assertEqual(season['key'], '/library/metadata/plex-%s/children'
+                         % self.SEASON_KEY)
+        self.assertEqual(season['parentRatingKey'], 'plex-' + self.SHOW_KEY)
+
+    def test_images_without_a_token_are_empty_not_an_error(self):
+        with mock.patch.object(self.plexmeta.config, 'plex_token', ''):
+            r = self.client.get('/tvdb/library/metadata/plex-%s/images'
+                                % self.MOVIE_KEY)
+        self.assertEqual(r.status_code, 200)
+
+    def test_unknown_plex_item_is_404(self):
+        r = self.client.get('/tvdb/library/metadata/plex-%s'
+                            % ('0' * 24))
+        self.assertEqual(r.status_code, 404)
+
+    def test_season_of_a_plex_show_comes_from_plex(self):
+        found = self.post(type=3, index=1, includeChildren=1,
+                          parentGuid='%s://show/plex-%s'
+                          % (self.ID, self.SHOW_KEY))
+        body = [c for c in self.calls if c[0] == 'POST'][0][2]
+        self.assertEqual(body['parentGuid'], 'plex://show/' + self.SHOW_KEY)
+        season = found[0]
+        self.assertEqual(season['ratingKey'], 'plex-' + self.SEASON_KEY)
+        self.assertEqual(season['parentGuid'], '%s://show/plex-%s'
+                         % (self.ID, self.SHOW_KEY))
+        ep = season['Children']['Metadata'][0]
+        self.assertEqual(ep['guid'], '%s://episode/plex-%s'
+                         % (self.ID, self.EP_KEY))
+        self.assertEqual(ep['grandparentKey'],
+                         '/library/metadata/plex-' + self.SHOW_KEY)
+
+    def test_rematch_by_our_plex_guid_if_it_fits(self):
+        guid = '%s://movie/plex-%s' % (self.ID, self.MOVIE_KEY)
+        found = self.post(type=1, title='Yellow Mirror', year=2026,
+                          guid=guid)
+        self.assertEqual([(m['ratingKey'], m['score']) for m in found],
+                         [('plex-' + self.MOVIE_KEY, 100)])
+        self.assertEqual(self.post(type=1, title='The Matrix', year=1999,
+                                   guid=guid), [])

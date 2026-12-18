@@ -1,0 +1,208 @@
+"""Plex's own metadata, for the titles TheTVDB doesn't have.
+
+In a library whose agent is this provider, Plex asks only this provider,
+also after you pick a result from another agent in Fix Match. So a film or
+show TheTVDB lacks could only be matched wrong or filled in by hand.
+
+Plex's metadata service (metadata.provider.plex.tv, what Plex Movie and
+Plex Series use) answers in the same format as this provider. With
+PLEX_TOKEN set, Fix Match lists Plex's results after TheTVDB's, and an
+item matched to one is served Plex's metadata through this provider from
+then on: seasons and episodes too. The library keeps this provider as its
+agent; only those items come from Plex.
+
+Plex's items get keys of our own so the two can't be confused:
+    plex-<Plex key>    e.g. plex-6a556817f2b72cb524f83c4c
+and every key and guid in Plex's answers is rewritten to point back here
+(plex://movie/X -> <identifier>://movie/plex-X). Outside ids (the Guid
+list) are kept as Plex sends them.
+
+Automatic matches never use Plex: only what you pick in Fix Match.
+Plex's service wants the token for every request. Without it, items
+matched to Plex earlier answer 503, which Plex retries, keeping the data
+it already has.
+"""
+import logging
+import re
+
+import requests
+
+from .config import config
+from . import mapping
+
+log = logging.getLogger(__name__)
+
+PREFIX = 'plex-'
+_PLEX_KEY_RE = re.compile(r'^[0-9a-f]{16,40}$')
+_PLEX_GUID_RE = re.compile(r'^plex://([a-z]+)/([0-9a-f]{16,40})$')
+_PATH_RE = re.compile(r'/library/metadata/([0-9a-f]{16,40})(?=$|[/?])')
+KEY_FIELDS = ('ratingKey', 'parentRatingKey', 'grandparentRatingKey')
+PATH_FIELDS = ('key', 'parentKey', 'grandparentKey')
+GUID_FIELDS = ('guid', 'parentGuid', 'grandparentGuid')
+# Plex's own extras about the item, not metadata: dropped.
+DROP_FIELDS = ('Similar', 'userState', 'publicPagesURL',
+               'librarySectionID', 'librarySectionTitle')
+# The match fields Plex's service reads. Our guids are translated; any
+# other guid is left out: an item's leftover ids are what brought a wrong
+# match back before.
+MATCH_FIELDS = ('type', 'title', 'year', 'index', 'parentIndex', 'manual',
+                'includeChildren', 'episodeOrder', 'episodeOrdering',
+                'language')
+
+_session = requests.Session()
+
+
+def searchable():
+    return bool(config.plex_token) and config.plex_fallback
+
+
+def plex_key(rating_key):
+    """The Plex key in one of our plex- keys, else None."""
+    text = mapping.text_of(rating_key)
+    if not text.startswith(PREFIX):
+        return None
+    key = text[len(PREFIX):]
+    return key if _PLEX_KEY_RE.match(key) else None
+
+
+def own_guid_key(value, identifier):
+    """The Plex key in one of our guids for a Plex item, else None."""
+    value = mapping.text_of(value).split('?', 1)[0]
+    if not identifier or not value.startswith(identifier + '://'):
+        return None
+    return plex_key(value.rstrip('/').rsplit('/', 1)[-1])
+
+
+def rewrite(value, identifier):
+    """Plex's answer with every key and guid pointing back here."""
+    if isinstance(value, list):
+        return [rewrite(v, identifier) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for field, item in value.items():
+        if field in DROP_FIELDS:
+            continue
+        if field in KEY_FIELDS and isinstance(item, str) and \
+                _PLEX_KEY_RE.match(item):
+            item = PREFIX + item
+        elif field in PATH_FIELDS and isinstance(item, str):
+            item = _PATH_RE.sub(lambda m: '/library/metadata/%s%s'
+                                % (PREFIX, m.group(1)), item)
+        elif field in GUID_FIELDS and isinstance(item, str):
+            found = _PLEX_GUID_RE.match(item)
+            if found:
+                item = '%s://%s/%s%s' % (identifier, found.group(1), PREFIX,
+                                         found.group(2))
+        elif field == 'identifier':
+            item = identifier
+        else:
+            item = rewrite(item, identifier)
+        out[field] = item
+    return out
+
+
+def _params(args=None):
+    params = dict(args or {})
+    if config.plex_token:
+        params['X-Plex-Token'] = config.plex_token
+    return params
+
+
+def _url(path):
+    return '%s/%s' % (config.plex_base.rstrip('/'), path.lstrip('/'))
+
+
+def get(path, args=None):
+    """GET a path of Plex's service -> (status, JSON or None)."""
+    try:
+        resp = _session.get(_url(path), params=_params(args),
+                            headers={'Accept': 'application/json'},
+                            timeout=config.timeout)
+    except requests.RequestException as err:
+        log.warning('Plex metadata %s failed: %s', path, err)
+        return 503, None
+    if resp.status_code != 200:
+        log.info('Plex metadata %s answered %s', path, resp.status_code)
+        return resp.status_code, None
+    try:
+        return 200, resp.json()
+    except ValueError:
+        return 502, None
+
+
+def match(hints, identifier):
+    """Plex's match results for these hints, rewritten, or []."""
+    if not searchable():
+        return []
+    body = {k: hints[k] for k in MATCH_FIELDS if hints.get(k) not in
+            (None, '')}
+    for field in ('parentGuid', 'grandparentGuid'):
+        key = own_guid_key(hints.get(field), identifier)
+        if key:
+            kind = 'show'
+            if field == 'parentGuid' and \
+                    mapping.text_of(hints.get('type')) == '4':
+                kind = 'season'
+            body[field] = 'plex://%s/%s' % (kind, key)
+    if not body.get('title') and 'parentGuid' not in body and \
+            'grandparentGuid' not in body:
+        return []
+    try:
+        resp = _session.post(_url('/library/metadata/matches'),
+                             params=_params(), json=body,
+                             headers={'Accept': 'application/json'},
+                             timeout=config.timeout)
+    except requests.RequestException as err:
+        log.warning('Plex metadata match failed: %s', err)
+        return []
+    if resp.status_code != 200:
+        log.info('Plex metadata match answered %s', resp.status_code)
+        return []
+    try:
+        data = resp.json()
+    except ValueError:
+        return []
+    items = (data.get('MediaContainer') or {}).get('Metadata') or []
+    return rewrite(items, identifier)
+
+
+def fix_match_items(hints, identifier, after):
+    """Plex's results for Fix Match, to list with TheTVDB's `after`.
+
+    Marked in their summary and left out when they are the same title (by
+    IMDb or TMDB id) as one of TheTVDB's results. Scored the way TheTVDB's
+    are (series.match_scores), but never as high as a sure TheTVDB match:
+    one named like the title and within a year gets at most 81, so it
+    lists above TheTVDB's guesses ("Yellow Mirror" (2026) from Plex above
+    a 1984 film TheTVDB offered at 50) and below TheTVDB's own match.
+    Anything else from Plex is a guess and stays at 40 or under.
+    """
+    from .series import match_scores, SCORE_FLOOR
+    seen = set()
+    for item in after:
+        for guid in item.get('Guid') or []:
+            if guid.get('id', '').startswith(('imdb://', 'tmdb://')):
+                seen.add(guid['id'])
+    found = []
+    for item in match(hints, identifier):
+        ids = {g.get('id') for g in item.get('Guid') or []}
+        if not ids & seen:
+            found.append(item)
+    query = mapping.clean_title(mapping.hint(hints, mapping.TITLE_KEYS))
+    scores = match_scores([{'name': i.get('title'), 'year': i.get('year')}
+                           for i in found], query, mapping.hint_year(hints))
+    for item, score in zip(found, scores):
+        item['summary'] = '[From Plex] %s' % (item.get('summary') or '')
+        item['score'] = min(SCORE_FLOOR - 1, score) if score > 50 else \
+            max(1, min(40, score - 10))
+    return found
+
+
+def season_or_episode(hints, identifier):
+    """A season or episode match under a show matched through Plex, or
+    None when the parent isn't one of ours from Plex."""
+    if not any(own_guid_key(hints.get(f), identifier)
+               for f in ('parentGuid', 'grandparentGuid')):
+        return None
+    return match(dict(hints, manual=None), identifier)

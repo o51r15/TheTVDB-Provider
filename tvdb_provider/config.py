@@ -214,6 +214,14 @@ class Config(object):
     # the manifest lists Plex's movie type too, so Plex offers this provider
     # for movie libraries. Off takes movies out of the manifest again.
     movies = _bool('TVDB_MOVIES', True)
+    # Plex's own metadata in Fix Match, for the titles TheTVDB doesn't have
+    # (see plexmeta.py). It needs a Plex account token; without one
+    # nothing from Plex is offered. TVDB_PLEX_FALLBACK=false turns it off
+    # with the token still set.
+    plex_token = _str('PLEX_TOKEN', '').strip()
+    plex_fallback = _bool('TVDB_PLEX_FALLBACK', True)
+    plex_base = _str('PLEX_METADATA_BASE',
+                     'https://metadata.provider.plex.tv')
 
     # --- service ---
     log_level = _str('TVDB_LOG_LEVEL', 'INFO')
