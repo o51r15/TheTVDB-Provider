@@ -3100,8 +3100,122 @@ class MovieTest(unittest.TestCase):
 
     def test_a_wrong_year_is_dropped_and_the_title_tried_again(self):
         found = self.match(title='The Matrix', year=2005)
-        self.assertEqual([s[1] for s in self.searches], ['2005', None])
+        # The asked year, the years either side, then no year; a film
+        # six years out is still offered when nothing closer exists.
+        self.assertEqual([s[1] for s in self.searches],
+                         ['2005', '2004', '2006', None])
         self.assertEqual(found[0]['ratingKey'], 'movie-169')
+
+    def search_table(self, table):
+        """tvdb.search answering from {(query, year): rows}."""
+        def search(query, year=None, kind='series'):
+            self.searches.append((query, year, kind))
+            return [dict(r) for r in table.get((query, year), [])]
+        patcher = mock.patch.object(tvdb, 'search', search)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def row(self, ident, name, year, **extra):
+        return dict({'tvdb_id': str(ident), 'id': 'movie-%s' % ident,
+                     'type': 'movie', 'name': name, 'year': str(year)},
+                    **extra)
+
+    def test_year_one_off_finds_the_named_film_not_the_asked_years_fuzz(self):
+        # Seen live: Plex has House as 1985, TheTVDB as 1986, and the
+        # 1985 search fills up with other films ("Vegetable House").
+        self.search_table({
+            ('House', '1985'): [self.row(259350, 'Vegetable House', 1985)],
+            ('House', '1984'): [],
+            ('House', '1986'): [self.row(4852, 'House', 1986)],
+        })
+        found = self.match(title='House', year=1985)
+        self.assertEqual([m['ratingKey'] for m in found],
+                         ['movie-4852', 'movie-259350'])
+
+    def test_year_one_off_by_translation(self):
+        # Parasite is "기생충" on TheTVDB, found through its translation.
+        self.search_table({
+            ('Parasite', '2020'): [self.row(137882, 'Rebuilding Paradise',
+                                            2020)],
+            ('Parasite', '2019'): [self.row(
+                41517, '기생충', 2019, translations={'eng': 'Parasite'})],
+        })
+        found = self.match(title='Parasite', year=2020)
+        self.assertEqual(found[0]['ratingKey'], 'movie-41517')
+
+    def test_the_asked_year_wins_when_it_has_the_film(self):
+        self.search_table({
+            ('Dune', '1984'): [self.row(1406, 'Dune', 1984)],
+        })
+        found = self.match(title='Dune', year=1984)
+        self.assertEqual(found[0]['ratingKey'], 'movie-1406')
+        self.assertEqual(len(self.searches), 1)
+
+    def test_long_title_found_by_its_last_piece(self):
+        self.search_table({
+            ('The Force Awakens', None): [
+                self.row(213, 'Star Wars: The Force Awakens', 2015),
+                self.row(999, 'The Force Awakens Documentary', 2009)],
+        })
+        found = self.match(
+            title='Star Wars: Episode VII - The Force Awakens', year=2015)
+        self.assertEqual([m['ratingKey'] for m in found], ['movie-213'])
+        self.assertNotIn(('Episode VII', None, 'movie'), self.searches)
+
+    def test_pieces_only_when_the_full_title_finds_nothing(self):
+        self.search_table({
+            ('Alien: Covenant', None): [self.row(5, 'Alien: Covenant', 2017)],
+            ('Covenant', None): [self.row(6, 'Covenant', 2017)],
+        })
+        found = self.match(title='Alien: Covenant')
+        self.assertEqual(found[0]['ratingKey'], 'movie-5')
+        self.assertEqual([s[0] for s in self.searches], ['Alien: Covenant'])
+
+    def test_full_title_finding_nothing_is_tried_shorter(self):
+        # Seen live: TheTVDB has no results for the whole title but finds
+        # the film with its last word dropped.
+        name = "The Girl Who Kicked the Hornet's Nest"
+        self.search_table({
+            ("The Girl Who Kicked the Hornet's", None): [
+                self.row(1987, name, 2009)],
+            ('The Girl Who Kicked the', None): [
+                self.row(1987, name, 2009), self.row(5, 'Other', 2009)],
+        })
+        found = self.match(title=name, year=2009)
+        self.assertEqual([m['ratingKey'] for m in found], ['movie-1987'])
+
+    def test_shorter_title_keeps_only_the_whole_name(self):
+        self.search_table({
+            ('Hornet Nest Movie', None): [],
+            ('Hornet Nest', None): [self.row(66449, "Hornet's Nest", 2012)],
+        })
+        self.assertEqual(self.match(title='Hornet Nest Movie Here'), [])
+
+    def test_no_year_on_tvdb_beats_a_translation_years_off(self):
+        self.search_table({
+            ('Ghost Game', '2024'): [],
+            ('Ghost Game', '2023'): [],
+            ('Ghost Game', '2025'): [],
+            ('Ghost Game', None): [
+                self.row(333862, 'เกมเซ่นผี', 2020,
+                         translations={'eng': 'Ghost Game'}),
+                self.row(368318, 'Ghost Game', '')],
+        })
+        found = self.match(title='Ghost Game', year=2024)
+        self.assertEqual(found[0]['ratingKey'], 'movie-368318')
+
+    def test_title_from_the_file_when_plex_sends_none(self):
+        from tvdb_provider import movies
+        cases = {
+            '/movies/Blade Runner (1982)/Blade.Runner.1982.1080p.mkv':
+                'Blade Runner',
+            '/dl/Blade.Runner.1982.1080p.BluRay.x264.mkv': 'Blade Runner',
+            '/dl/The.Thing.2011.REPACK.720p.WEB-DL.mkv': 'The Thing',
+            '/dl/1917.2019.2160p.UHD.mkv': '1917',
+            'Heat.mkv': 'Heat',
+        }
+        for path, want in cases.items():
+            self.assertEqual(movies.query_from_file(path), want, path)
 
     def test_imdb_guid_picks_the_movie_row_not_the_series_row(self):
         # /search/remoteid answers with series and movies alike.
