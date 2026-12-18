@@ -850,6 +850,43 @@ def match_scores(rows, query, year=None, trusted=()):
     return out
 
 
+def record_names(record, translations=None):
+    """Every name an extended record goes by: its name, its translations
+    and its aliases (TheTVDB writes aliases as {language, name})."""
+    names = [record.get('name')] if isinstance(record, dict) else []
+    if isinstance(translations, dict):
+        names.append(translations.get('name'))
+    if isinstance(record, dict):
+        tr = record.get('translations')
+        if isinstance(tr, dict):
+            names += [t.get('name') for t in tr.get('nameTranslations') or []
+                      if isinstance(t, dict)]
+        for alias in record.get('aliases') or []:
+            names.append(alias.get('name') if isinstance(alias, dict)
+                         else alias)
+    return [mapping.text_of(n) for n in names if n]
+
+
+def fits_hints(names, found_year, hints):
+    """Does a record an id pointed at agree with the item Plex is matching?
+
+    Plex sends the ids an item already carries, and keeps them after an
+    Unmatch. A wrong match therefore came straight back: "Yellow Mirror"
+    (2026) had been matched to a 1984 film, and every new match arrived
+    with that film's IMDb id. So an id from a GUID must fit: within a year
+    of the item's year, or, with no year to compare, named like its title.
+    With neither a year nor a title there is nothing to disagree with.
+    """
+    year = mapping.hint_year(hints)
+    if year and found_year:
+        return abs(int(found_year) - int(year)) <= 1
+    query = _comparable(mapping.clean_title(
+        mapping.hint(hints, mapping.TITLE_KEYS)))
+    if not query:
+        return True
+    return any(query in name_forms(n) for n in names)
+
+
 def for_request(items, hints):
     """The match results to answer with.
 
@@ -977,28 +1014,31 @@ def make_tv_provider(name, identifier, title):
                 return record['id']
         return None
 
-    def series_from_hints(hints):
-        """A series id from a GUID or an id hint, else None.
+    def series_candidates(hints):
+        """Series ids from GUIDs and id hints, best first, as
+        (id, from_guid). from_guid marks an id Plex sent with the item,
+        which has to fit the item before it's used (see fits_hints); an
+        id in the folder or file name was put there on purpose.
 
         In order: our own or a TheTVDB GUID (including the one the built-in
         TheTVDB agent or HAMA left behind), a {tvdb-...} hint, an IMDb or
         TMDB GUID, then an {imdb-...} or {tmdb-...} hint.
         """
         if not config.match_by_id_hint:
-            return None
+            return
         found = mapping.guid_tvdb_id(hints, identifier)
         if found:
-            return found
+            yield found, True
         for keys in (mapping.TITLE_KEYS, mapping.FILE_KEYS):
             found = mapping.extract_tvdb_id(mapping.hint(hints, keys))
             if found:
-                return found
+                yield found, False
         for value in mapping.hint_guids(hints):
             parsed = mapping.parse_guid(value, identifier)
             if parsed and parsed[0] in ('imdb', 'tmdb'):
                 found = series_from_remote(parsed[1])
                 if found:
-                    return found
+                    yield found, True
         # A folder carrying only {imdb-...} or {tmdb-...} still resolves,
         # which is common for Sonarr-managed libraries.
         for keys in (mapping.TITLE_KEYS, mapping.FILE_KEYS):
@@ -1006,15 +1046,28 @@ def make_tv_provider(name, identifier, title):
             if remote:
                 found = series_from_remote(remote)
                 if found:
-                    return found
+                    yield found, False
+
+    def series_from_hints(hints):
+        """The first series id from series_candidates, as a season match
+        uses it (its parent show's ids), else None."""
+        for found, _ in series_candidates(hints):
+            return found
         return None
 
     def match_show(hints):
-        series_id = series_from_hints(hints)
-        if series_id:
+        for series_id, from_guid in series_candidates(hints):
             base, extended, translations = load_series(series_id)
             if not base:
-                return box([])
+                continue
+            record = extended if isinstance(extended, dict) else base
+            if from_guid and not fits_hints(
+                    record_names(record, translations),
+                    mapping.year_of(record), hints):
+                log.info('[%s] show %s from the item\'s ids doesn\'t fit '
+                         '%r; not using it', name, series_id,
+                         mapping.hint(hints, mapping.TITLE_KEYS))
+                continue
             item = series_to_show(base, identifier, extended, translations,
                                   order)
             item['score'] = 100

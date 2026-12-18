@@ -222,41 +222,49 @@ def movie_from_remote(remote):
     return None
 
 
-def movie_from_hints(hints, identifier):
-    """A movie id from a GUID or an id hint, else None.
+def movie_candidates(hints, identifier):
+    """Movie ids from GUIDs and id hints, best first, as (id, from_guid).
 
     In order: our own movie GUID, a tvdb:// GUID, a {tvdb-...} hint (in a
     movie library that is a movie id), then IMDb or TMDB, as a GUID or as
-    an {imdb-...} / {tmdb-...} hint.
+    an {imdb-...} / {tmdb-...} hint. from_guid marks an id Plex sent with
+    the item; it has to fit the item before it's used (series.fits_hints).
+    An id in the folder or file name was put there on purpose.
     """
     if not config.match_by_id_hint:
-        return None
+        return
     guids = mapping.hint_guids(hints)
     for value in guids:
         if identifier and value.startswith(identifier + '://'):
             found = _OWN_MOVIE_RE.search(value)
             if found:
-                return found.group(1)
+                yield found.group(1), True
     for value in guids:
         parsed = mapping.parse_guid(value, None)
         if parsed and parsed[0] == 'tvdb':
-            return parsed[1]
+            yield parsed[1], True
     for keys in (mapping.TITLE_KEYS, mapping.FILE_KEYS):
         found = mapping.extract_tvdb_id(mapping.hint(hints, keys))
         if found:
-            return found
+            yield found, False
     for value in guids:
         parsed = mapping.parse_guid(value, None)
         if parsed and parsed[0] in ('imdb', 'tmdb'):
             found = movie_from_remote(parsed[1])
             if found:
-                return found
+                yield found, True
     for keys in (mapping.TITLE_KEYS, mapping.FILE_KEYS):
         remote = mapping.extract_remote_id(mapping.hint(hints, keys))
         if remote:
             found = movie_from_remote(remote)
             if found:
-                return found
+                yield found, False
+
+
+def movie_from_hints(hints, identifier):
+    """The first movie id from movie_candidates, unchecked, else None."""
+    for found, _ in movie_candidates(hints, identifier):
+        return found
     return None
 
 
@@ -436,15 +444,24 @@ def match(hints, identifier):
     that the title is searched, movies only, with the year when there is
     one; a year that finds nothing is dropped and the title tried again.
     """
-    movie_id = movie_from_hints(hints, identifier)
-    if movie_id:
+    from .series import fits_hints, record_names
+    for movie_id, from_guid in movie_candidates(hints, identifier):
         record, translations = load(movie_id)
-        if record:
-            item = movie_to_item(record, identifier, translations, movie_id)
-            item['score'] = 100
-            return [item]
-        log.info('movie %s named by a hint was not found on TheTVDB; '
-                 'searching the title instead', movie_id)
+        if not record:
+            log.info('movie %s named by a hint was not found on TheTVDB',
+                     movie_id)
+            continue
+        if from_guid and not fits_hints(record_names(record, translations),
+                                        _year_of(record), hints):
+            log.info('movie %s from the item\'s ids (%s, %s) doesn\'t fit '
+                     '%r (%s); not using it', movie_id, record.get('name'),
+                     record.get('year'),
+                     mapping.hint(hints, mapping.TITLE_KEYS),
+                     mapping.hint_year(hints))
+            continue
+        item = movie_to_item(record, identifier, translations, movie_id)
+        item['score'] = 100
+        return [item]
 
     query = mapping.clean_title(mapping.hint(hints, mapping.TITLE_KEYS))
     if not query and config.match_by_filename:

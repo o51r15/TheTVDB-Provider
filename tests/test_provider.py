@@ -1493,8 +1493,10 @@ class EpisodeOrderTest(unittest.TestCase):
         for guid in ('com.plexapp.agents.thetvdb://354020?lang=de',
                      'tvdb://354020',
                      'com.plexapp.agents.hama://tvdb2-354020?lang=en'):
+            # Plex's title can differ from TheTVDB's (another agent named
+            # it); the id still wins while the year fits.
             keys, looked, searched = self.match(
-                {'guid': guid, 'title': 'Something Else'})
+                {'guid': guid, 'title': 'Something Else', 'year': 2019})
             self.assertEqual(keys, ['show-354020'], guid)
             self.assertEqual((looked, searched), ([], []), guid)
 
@@ -1504,10 +1506,38 @@ class EpisodeOrderTest(unittest.TestCase):
                      'tmdb://1437',
                      'com.plexapp.agents.themoviedb://1437?lang=en'):
             keys, looked, searched = self.match(
-                {'guid': guid, 'title': 'Something Else'},
+                {'guid': guid, 'title': 'Something Else', 'year': 2002},
                 self.FIREFLY_REMOTE)
             self.assertEqual(keys, ['show-78874'], guid)
             self.assertEqual(searched, [], guid)
+
+    def test_an_id_left_on_the_item_that_does_not_fit_is_ignored(self):
+        # Plex keeps an item's ids after Unmatch and sends them with every
+        # new match, so a wrong match came straight back.
+        for body in ({'guid': 'tvdb://354020', 'title': 'Firefly',
+                      'year': 2002},
+                     {'guid': 'imdb://tt0303461', 'title': "Abby's",
+                      'year': 2019},
+                     {'guid': 'tvdb://354020', 'title': 'Firefly'}):
+            keys, looked, searched = self.match(body, self.FIREFLY_REMOTE)
+            self.assertEqual(keys, [], body)
+            self.assertEqual(set(searched), {body['title']}, body)
+
+    def test_an_id_left_on_the_item_fits_by_name_without_a_year(self):
+        keys, _, searched = self.match({'guid': 'tvdb://354020',
+                                        'title': "Abby's"})
+        self.assertEqual((keys, searched), (['show-354020'], []))
+
+    def test_a_folder_id_is_trusted_even_against_the_year(self):
+        keys, _, searched = self.match({'title': 'Firefly {tvdb-354020}',
+                                        'year': 2002})
+        self.assertEqual((keys, searched), (['show-354020'], []))
+
+    def test_a_bad_guid_falls_through_to_the_folder_id(self):
+        keys, _, _ = self.match({'guid': 'tvdb://354020',
+                                 'title': 'Firefly {tvdb-78874}',
+                                 'year': 2002})
+        self.assertEqual(keys, ['show-78874'])
 
     def test_movie_only_remote_result_is_ignored(self):
         keys, looked, searched = self.match(
@@ -3405,7 +3435,7 @@ class MovieTest(unittest.TestCase):
         # /search/remoteid answers with series and movies alike.
         self.remote['tt0133093'] = [{'series': {'id': 77013}},
                                     {'movie': {'id': 169}}]
-        found = self.match(title='Whatever',
+        found = self.match(title='Matrix', year=1999,
                            guid='com.plexapp.agents.imdb://tt0133093?lang=en')
         self.assertEqual([m['ratingKey'] for m in found], ['movie-169'])
         self.assertEqual(found[0]['score'], 100)
@@ -3417,6 +3447,33 @@ class MovieTest(unittest.TestCase):
         self.assertTrue(self.searches)
         self.assertEqual(found[0]['ratingKey'], 'movie-169')
 
+    def test_a_wrong_match_left_on_the_item_does_not_come_back(self):
+        # Seen live: "Yellow Mirror" (2026) had been matched to a 1984
+        # film. After Unmatch, and after picking the right film under
+        # another agent, Plex still sent that film's IMDb id with every
+        # match, and it came straight back at 100.
+        self.remote['tt0133093'] = [{'movie': {'id': 169}}]
+        for hints in ({'guid': 'imdb://tt0133093'},
+                      {'guid': 'tv.plex.agents.custom.tvdb://movie/movie-169'},
+                      {'guid': 'tvdb://169'}):
+            found = self.match(auto=True, title='Yellow Mirror', year=2026,
+                               **hints)
+            self.assertEqual(found, [], hints)
+        self.assertEqual({s[0] for s in self.searches}, {'Yellow Mirror'})
+
+    def test_an_id_on_the_item_fits_by_name_when_plex_has_no_year(self):
+        self.remote['tt0133093'] = [{'movie': {'id': 169}}]
+        found = self.match(auto=True, title='The Matrix',
+                           guid='imdb://tt0133093')
+        self.assertEqual(self.scores(found), [('movie-169', 100)])
+        self.assertEqual(self.match(auto=True, title='Yellow Mirror',
+                                    guid='imdb://tt0133093'), [])
+
+    def test_a_folder_id_is_trusted_whatever_the_year(self):
+        found = self.match(auto=True, title='Yellow Mirror {tvdb-169}',
+                           year=2026)
+        self.assertEqual(self.scores(found), [('movie-169', 100)])
+
     def test_tvdb_hint_in_the_folder_name(self):
         found = self.match(title='The Matrix {tvdb-169}')
         self.assertEqual([m['ratingKey'] for m in found], ['movie-169'])
@@ -3424,7 +3481,8 @@ class MovieTest(unittest.TestCase):
 
     def test_own_guid_rematches_by_id(self):
         found = self.match(
-            title='x', guid='tv.plex.agents.custom.tvdb://movie/movie-169')
+            title='The Matrix',
+            guid='tv.plex.agents.custom.tvdb://movie/movie-169')
         self.assertEqual([m['ratingKey'] for m in found], ['movie-169'])
 
     def test_id_hints_off_searches_the_title(self):
