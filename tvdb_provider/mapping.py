@@ -305,7 +305,15 @@ def _lang_rank(lang, prefer):
     return len(prefer) + 1
 
 
-def images_for(record, title=''):
+# Movie artwork has its own type numbers (TheTVDB's /artwork/types,
+# recordType movie): 14 Poster, 15 Background, 16 Banner, 18 Icon,
+# 21 Cinemagraph, 24 ClearArt, 25 ClearLogo. Only these reach a movie;
+# anything else on a movie record (actor photos, 13, say) is dropped.
+MOVIE_ART_TYPE_MAP = {14: 'coverPoster', 15: 'background', 25: 'clearLogo',
+                      18: 'backgroundSquare'}
+
+
+def images_for(record, title='', type_map=None):
     """A Plex Image array, best-language-first.
 
     Entries whose language is neither wanted nor neutral are dropped when
@@ -334,9 +342,12 @@ def images_for(record, title=''):
             if not isinstance(art, dict):
                 continue
             art_type = art.get('type')
-            if art_type in ART_TYPE_SKIP:
+            if type_map is not None:
+                kind = type_map.get(art_type)
+            elif art_type in ART_TYPE_SKIP:
                 continue
-            kind = ART_TYPE_MAP.get(art_type)
+            else:
+                kind = ART_TYPE_MAP.get(art_type)
             if not kind:
                 continue
             add(kind, _image_url(art.get('image')) or _image_url(art),
@@ -492,6 +503,52 @@ def people_by_job(record):
 def people_from(record):
     """The cast (Plex Role array) from an extended record."""
     return people_by_job(record).get('Role', [])
+
+
+# Outside ids for a Guid list. Seerr reads ids only from this list, never
+# from the combined guid string, and Kometa, Tautulli and the like read it
+# too. #21
+#
+# TheTVDB's remoteIds are picked by their numeric type, never by
+# sourceName: four types are all called "TheMovieDB.com" (10 movie, 12 TV,
+# 15 person, 28 collection), and a TMDB id of the wrong kind would point
+# Seerr at another title. IMDb titles are type 2 (16 and 17 are people and
+# companies).
+TMDB_TV, TMDB_MOVIE = 12, 10
+_IMDB_ID_RE = re.compile(r'^tt\d+$')
+_TMDB_ID_RE = re.compile(r'^\d+$')
+
+
+def outside_guids(ident, record=None, tmdb_type=TMDB_TV, settings=None):
+    """[{'id': 'imdb://tt...'}, {'id': 'tmdb://...'}, {'id': 'tvdb://...'}]
+
+    `record` is an extended record (remoteIds) or a search row
+    (remote_ids); a base record carries neither, so it gives TheTVDB's own
+    id only. A source listed twice with different ids is left out rather
+    than guessed. Each source has its own TVDB_GUID_* switch, read from
+    `settings` (the caller's config) when given.
+    """
+    settings = settings or config
+    rows = []
+    if isinstance(record, dict):
+        rows = record.get('remoteIds') or record.get('remote_ids') or []
+    sources = (('imdb', 2, _IMDB_ID_RE, settings.guid_imdb),
+               ('tmdb', tmdb_type, _TMDB_ID_RE, settings.guid_tmdb))
+    out = []
+    for scheme, kind, valid, wanted in sources:
+        if not wanted:
+            continue
+        found = set()
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get('type') == kind:
+                value = text_of(row.get('id')).strip()
+                if valid.match(value):
+                    found.add(value)
+        if len(found) == 1:
+            out.append({'id': '%s://%s' % (scheme, found.pop())})
+    if settings.guid_tvdb and ident:
+        out.append({'id': 'tvdb://%s' % ident})
+    return out
 
 
 def tags_from(record, key, limit=None):

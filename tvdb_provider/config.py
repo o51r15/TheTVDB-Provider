@@ -210,6 +210,10 @@ class Config(object):
     guid_imdb = _bool('TVDB_GUID_IMDB', True)
     guid_tmdb = _bool('TVDB_GUID_TMDB', True)
     guid_tvdb = _bool('TVDB_GUID_TVDB', True)
+    # Movies as well as shows, from the same provider and the same address:
+    # the manifest lists Plex's movie type too, so Plex offers this provider
+    # for movie libraries. Off takes movies out of the manifest again.
+    movies = _bool('TVDB_MOVIES', True)
 
     # --- service ---
     log_level = _str('TVDB_LOG_LEVEL', 'INFO')

@@ -322,6 +322,21 @@ def series_extended(series_id, short=False):
     return data if isinstance(data, dict) else None
 
 
+def movie(movie_id):
+    data = get_json('movies/%s' % movie_id)
+    return data if isinstance(data, dict) else None
+
+
+def movie_extended(movie_id):
+    data = get_json('movies/%s/extended' % movie_id)
+    return data if isinstance(data, dict) else None
+
+
+def movie_translation(movie_id, lang):
+    data = get_json('movies/%s/translations/%s' % (movie_id, lang))
+    return data if isinstance(data, dict) else None
+
+
 def series_episodes(series_id, season_type='default', lang=None, page=None):
     """Episodes of a series in one season type.
 

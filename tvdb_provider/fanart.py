@@ -6,12 +6,15 @@ and only fills an empty slot with its first image. That's why the separate
 Fanart.tv-Provider was retired: for fanart.tv's art to be choosable in Plex,
 it has to come from this provider.
 
-fanart.tv knows shows by their TheTVDB id, so no lookup is needed. Without a
-key nothing is added and nothing is fetched.
+fanart.tv knows shows by their TheTVDB id, so no lookup is needed, and
+movies by their TMDB or IMDb id, which the movie's own record carries.
+Without a key nothing is added and nothing is fetched.
 
   shows   tvposter -> coverPoster, showbackground -> background,
           hdtvlogo / clearlogo -> clearLogo, tvsquare -> backgroundSquare
   seasons seasonposter -> coverPoster, seasonthumb -> background
+  movies  movieposter -> coverPoster, moviebackground -> background,
+          hdmovielogo / movielogo -> clearLogo
 
 fanart.tv's art goes after TheTVDB's, so TheTVDB's best poster and
 background stay the defaults.
@@ -38,6 +41,11 @@ SHOW = (
     ('background', ('showbackground',)),
     ('clearLogo', ('hdtvlogo', 'clearlogo')),
     ('backgroundSquare', ('tvsquare',)),
+)
+MOVIE = (
+    ('coverPoster', ('movieposter',)),
+    ('background', ('moviebackground',)),
+    ('clearLogo', ('hdmovielogo', 'movielogo')),
 )
 SEASON = (
     ('coverPoster', ('seasonposter',)),
@@ -103,7 +111,12 @@ def _fetch(path):
 
 def _get_tv(tvdb_id):
     """fanart.tv's record for a show, or {} when there's none or it fails."""
-    key = 'tv/%s' % tvdb_id
+    return _get('tv/%s' % tvdb_id)
+
+
+def _get(key):
+    """fanart.tv's record at a path (tv/<id>, movies/<id>), or {} when
+    there's none or it fails."""
     hit = _cache.get(key, config.fanart_cache_ttl)
     if hit is NEGATIVE:
         return {}
@@ -216,3 +229,21 @@ def season_images(series_id, season_no, title=''):
         return []
     data = _get_tv(tvdb)
     return _build(data, SEASON, title, season=season_no) if data else []
+
+
+def movie_images(ids, title=''):
+    """fanart.tv's art for a movie, as Plex Image entries.
+
+    fanart.tv knows movies by their TMDB or IMDb id; `ids` is those, best
+    first, and the first one fanart.tv has a record for is used."""
+    if not enabled():
+        return []
+    for ident in ids or []:
+        ident = str(ident or '').strip()
+        if not (ident.isdigit() or (ident.startswith('tt') and
+                                    ident[2:].isdigit())):
+            continue
+        data = _get('movies/%s' % ident)
+        if data:
+            return _build(data, MOVIE, title)
+    return []

@@ -2947,3 +2947,291 @@ class CacheFileTest(StoreTest.__base__):
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
+
+class MovieTest(unittest.TestCase):
+    """Movies from the same provider at the same address (type 1)."""
+
+    # The Matrix as TheTVDB returned it on 2026-12-18, trimmed.
+    MATRIX = {
+        'id': 169, 'name': 'The Matrix', 'year': '1999', 'runtime': 136,
+        'slug': 'the-matrix', 'originalCountry': 'usa',
+        'originalLanguage': 'eng',
+        'overview': 'Neo learns the truth.',
+        'image': 'base-poster',
+        'first_release': {'country': 'usa', 'date': '1999-03-31'},
+        'releases': [{'country': 'global', 'date': '1999-04-08'},
+                     {'country': 'usa', 'date': '1999-03-31'}],
+        'contentRatings': [
+            {'name': '15', 'country': 'gbr', 'contentType': 'movie'},
+            {'name': 'R', 'country': 'usa', 'contentType': 'movie'}],
+        'studios': [{'id': 29, 'name': 'Warner Bros. Pictures'}],
+        'production_countries': [
+            {'country': 'aus', 'name': 'Australia'},
+            {'country': 'usa', 'name': 'United States of America'}],
+        'genres': [{'name': 'Action'}, {'name': 'Science Fiction'}],
+        'remoteIds': [
+            {'id': 'tt0133093', 'type': 2, 'sourceName': 'IMDB'},
+            {'id': 'http://www.warnerbros.com/matrix', 'type': 4},
+            {'id': '603', 'type': 10, 'sourceName': 'TheMovieDB.com'},
+            {'id': 'Q83495', 'type': 18, 'sourceName': 'Wikidata'}],
+        'characters': [
+            {'personName': 'Keanu Reeves', 'name': 'Neo',
+             'peopleType': 'Actor', 'image': 'neo.jpg'},
+            {'personName': 'Lana Wachowski', 'peopleType': 'Director'},
+            {'personName': 'Lilly Wachowski', 'peopleType': 'Writer'}],
+        'artworks': [
+            {'type': 14, 'image': 'poster-en', 'language': 'eng',
+             'score': 5},
+            {'type': 14, 'image': 'poster-fr', 'language': 'fra',
+             'score': 50},
+            {'type': 15, 'image': 'background', 'language': None},
+            {'type': 25, 'image': 'logo-en', 'language': 'eng'},
+            {'type': 18, 'image': 'icon', 'language': None},
+            {'type': 24, 'image': 'clearart', 'language': 'eng'},
+            {'type': 13, 'image': 'actor-photo', 'language': None},
+            {'type': 16, 'image': 'banner', 'language': 'eng'}],
+    }
+    ROW = {
+        'id': 'movie-169', 'tvdb_id': '169', 'type': 'movie',
+        'name': 'The Matrix', 'year': '1999', 'overview': 'Row overview',
+        'image_url': 'row-poster',
+        'remote_ids': [
+            {'id': 'tt0133093', 'type': 2},
+            {'id': '603', 'type': 10}],
+    }
+    OTHER = {'id': 'movie-555', 'tvdb_id': '555', 'type': 'movie',
+             'name': 'The Matrix Revisited', 'year': '2001'}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.saved = {}
+        cls.searches = []
+        cls.remote = {}
+
+        def search(query, year=None, kind='series'):
+            cls.searches.append((query, year, kind))
+            if kind != 'movie':
+                return []
+            if year and year != '1999':
+                return []
+            return [dict(cls.OTHER), dict(cls.ROW)]
+
+        record = lambda mid: cls.MATRIX if str(mid) == '169' else None
+        stubs = {
+            'login': lambda: True,
+            'search': search,
+            'search_remote_id': lambda rid: list(cls.remote.get(rid, [])),
+            'movie': record,
+            'movie_extended': record,
+            'movie_translation': lambda mid, lang:
+                {'name': 'Matrix', 'overview': 'Neo erfährt die Wahrheit.'}
+                if lang == 'deu' and str(mid) == '169' else None,
+        }
+        for fn, stub in stubs.items():
+            cls.saved[fn] = getattr(tvdb, fn)
+            setattr(tvdb, fn, stub)
+        from tvdb_provider import app as app_mod, series
+        cls.series = series
+        cls.client = app_mod.create_app().test_client()
+
+    @classmethod
+    def tearDownClass(cls):
+        for fn, original in cls.saved.items():
+            setattr(tvdb, fn, original)
+
+    def setUp(self):
+        del self.searches[:]
+        self.remote.clear()
+        cfg = self.series.config
+        patcher = mock.patch.multiple(
+            cfg, movies=True, guid_imdb=True, guid_tmdb=True, guid_tvdb=True,
+            match_by_id_hint=True, fanart_api_key='')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def match(self, **hints):
+        hints.setdefault('type', 1)
+        resp = self.client.post('/tvdb/library/metadata/matches',
+                                json=hints)
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()['MediaContainer']['Metadata']
+
+    def movie(self, headers=None):
+        resp = self.client.get('/tvdb/library/metadata/movie-169',
+                               headers=headers or {})
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()['MediaContainer']['Metadata'][0]
+
+    # ------------------------------------------------------------ manifest
+
+    def test_manifest_lists_movies_with_the_tv_types(self):
+        types = self.client.get('/tvdb').get_json()['MediaProvider']['Types']
+        self.assertEqual([t['type'] for t in types], [1, 2, 3, 4])
+        self.assertEqual({t['Scheme'][0]['scheme'] for t in types},
+                         {'tv.plex.agents.custom.tvdb'})
+
+    def test_movies_off_leaves_the_tv_manifest_as_it_was(self):
+        with mock.patch.object(self.series.config, 'movies', False):
+            types = self.client.get('/tvdb').get_json()[
+                'MediaProvider']['Types']
+            self.assertEqual([t['type'] for t in types], [2, 3, 4])
+            self.assertEqual(self.match(title='The Matrix'), [])
+            resp = self.client.get('/tvdb/library/metadata/movie-169')
+            self.assertEqual(resp.status_code, 404)
+
+    def test_setting_defaults_on(self):
+        self.assertTrue(reload_config(TVDB_MOVIES=None).config.movies)
+        self.assertFalse(reload_config(TVDB_MOVIES='false').config.movies)
+
+    # ------------------------------------------------------------ matching
+
+    def test_title_search_asks_for_movies_and_ranks_the_exact_name(self):
+        found = self.match(title='The Matrix', year=1999)
+        self.assertEqual(self.searches[0], ('The Matrix', '1999', 'movie'))
+        self.assertEqual(found[0]['ratingKey'], 'movie-169')
+        self.assertEqual(found[0]['type'], 'movie')
+        self.assertEqual(found[0]['guid'],
+                         'tv.plex.agents.custom.tvdb://movie/movie-169')
+        self.assertEqual([g['id'] for g in found[0]['Guid']],
+                         ['imdb://tt0133093', 'tmdb://603', 'tvdb://169'])
+        self.assertEqual(found[0]['year'], 1999)
+        self.assertGreater(found[0]['score'], found[1]['score'])
+
+    def test_a_wrong_year_is_dropped_and_the_title_tried_again(self):
+        found = self.match(title='The Matrix', year=2005)
+        self.assertEqual([s[1] for s in self.searches], ['2005', None])
+        self.assertEqual(found[0]['ratingKey'], 'movie-169')
+
+    def test_imdb_guid_picks_the_movie_row_not_the_series_row(self):
+        # /search/remoteid answers with series and movies alike.
+        self.remote['tt0133093'] = [{'series': {'id': 77013}},
+                                    {'movie': {'id': 169}}]
+        found = self.match(title='Whatever',
+                           guid='com.plexapp.agents.imdb://tt0133093?lang=en')
+        self.assertEqual([m['ratingKey'] for m in found], ['movie-169'])
+        self.assertEqual(found[0]['score'], 100)
+        self.assertEqual(self.searches, [])
+
+    def test_tmdb_id_with_only_a_series_row_is_no_id_match(self):
+        self.remote['603'] = [{'series': {'id': 77013}}]
+        found = self.match(title='The Matrix', guid='tmdb://603')
+        self.assertTrue(self.searches)
+        self.assertEqual(found[0]['ratingKey'], 'movie-169')
+
+    def test_tvdb_hint_in_the_folder_name(self):
+        found = self.match(title='The Matrix {tvdb-169}')
+        self.assertEqual([m['ratingKey'] for m in found], ['movie-169'])
+        self.assertEqual(self.searches, [])
+
+    def test_own_guid_rematches_by_id(self):
+        found = self.match(
+            title='x', guid='tv.plex.agents.custom.tvdb://movie/movie-169')
+        self.assertEqual([m['ratingKey'] for m in found], ['movie-169'])
+
+    def test_id_hints_off_searches_the_title(self):
+        with mock.patch.object(self.series.config, 'match_by_id_hint',
+                               False):
+            self.match(title='The Matrix {tvdb-169}')
+        self.assertEqual(self.searches[0][0], 'The Matrix')
+
+    def test_show_matches_are_unchanged(self):
+        # A type 2 match still searches series, never movies.
+        self.match(type=2, title='The Matrix')
+        self.assertEqual({s[2] for s in self.searches}, {'series'})
+
+    # ------------------------------------------------------------ metadata
+
+    def test_movie_document(self):
+        m = self.movie()
+        self.assertEqual(m['ratingKey'], 'movie-169')
+        self.assertEqual(m['type'], 'movie')
+        self.assertEqual(m['title'], 'The Matrix')
+        self.assertNotIn('originalTitle', m)
+        self.assertEqual(m['year'], 1999)
+        self.assertEqual(m['originallyAvailableAt'], '1999-03-31')
+        self.assertEqual(m['duration'], 136 * 60000)
+        self.assertEqual(m['contentRating'], 'R')
+        self.assertEqual(m['studio'], 'Warner Bros. Pictures')
+        self.assertEqual([g['tag'] for g in m['Genre']],
+                         ['Action', 'Science Fiction'])
+        self.assertEqual([c['tag'] for c in m['Country']],
+                         ['Australia', 'United States of America'])
+        self.assertEqual(m['Role'][0]['tag'], 'Keanu Reeves')
+        self.assertEqual(m['Role'][0]['role'], 'Neo')
+        self.assertEqual([d['tag'] for d in m['Director']], ['Lana Wachowski'])
+        self.assertEqual([w['tag'] for w in m['Writer']], ['Lilly Wachowski'])
+        self.assertEqual([g['id'] for g in m['Guid']],
+                         ['imdb://tt0133093', 'tmdb://603', 'tvdb://169'])
+
+    def test_movie_art_uses_the_movie_types(self):
+        m = self.movie()
+        pairs = [(i['type'], i['url']) for i in m['Image']]
+        self.assertEqual(pairs[0], ('coverPoster', 'poster-en'))
+        self.assertIn(('background', 'background'), pairs)
+        self.assertIn(('clearLogo', 'logo-en'), pairs)
+        self.assertIn(('backgroundSquare', 'icon'), pairs)
+        urls = {u for _, u in pairs}
+        for dropped in ('clearart', 'actor-photo', 'banner', 'poster-fr'):
+            self.assertNotIn(dropped, urls)
+        self.assertEqual(m['thumb'], 'poster-en')
+        self.assertEqual(m['art'], 'background')
+        resp = self.client.get('/tvdb/library/metadata/movie-169/images')
+        self.assertEqual(
+            [(i['type'], i['url'])
+             for i in resp.get_json()['MediaContainer']['Image']], pairs)
+
+    def test_german_library_gets_the_translation(self):
+        m = self.movie({'X-Plex-Language': 'de'})
+        self.assertEqual(m['title'], 'Matrix')
+        self.assertEqual(m['originalTitle'], 'The Matrix')
+        self.assertEqual(m['summary'], 'Neo erfährt die Wahrheit.')
+
+    def test_library_country_picks_the_rating(self):
+        m = self.movie({'X-Plex-Country': 'GB'})
+        self.assertEqual(m['contentRating'], 'gb/15')
+
+    def test_tmdb_tv_id_is_never_a_movie_guid(self):
+        record = dict(self.MATRIX, remoteIds=[{'id': '603', 'type': 12}])
+        from tvdb_provider import movies
+        self.assertEqual([g['id'] for g in
+                          movies.remote_guids(169, record)], ['tvdb://169'])
+
+    def test_unknown_movie_is_404_and_has_no_children(self):
+        resp = self.client.get('/tvdb/library/metadata/movie-999')
+        self.assertEqual(resp.status_code, 404)
+        resp = self.client.get('/tvdb/library/metadata/movie-169/children')
+        self.assertEqual(resp.get_json()['MediaContainer']['Metadata'], [])
+        resp = self.client.get('/tvdb/library/metadata/movie-abc')
+        self.assertEqual(resp.status_code, 404)
+
+    def test_fanart_movie_art_comes_after_tvdb_by_tmdb_id(self):
+        from tvdb_provider import fanart
+        calls = []
+
+        def get(key):
+            calls.append(key)
+            return {'movieposter': [{'url': 'fa-poster', 'lang': 'en',
+                                     'likes': '3'}],
+                    'hdmovielogo': [{'url': 'fa-logo', 'lang': 'en'}]}
+        with mock.patch.object(fanart, '_get', get), \
+                mock.patch.object(fanart.config, 'fanart_api_key', 'k'):
+            m = self.movie()
+        self.assertEqual(calls, ['movies/603'])
+        posters = [i['url'] for i in m['Image'] if i['type'] == 'coverPoster']
+        self.assertEqual(posters[0], 'poster-en')
+        self.assertIn('fa-poster', posters)
+        self.assertIn(('clearLogo', 'fa-logo'),
+                      [(i['type'], i['url']) for i in m['Image']])
+
+    def test_fanart_falls_back_to_the_imdb_id(self):
+        from tvdb_provider import fanart
+        calls = []
+
+        def get(key):
+            calls.append(key)
+            return {}
+        with mock.patch.object(fanart, '_get', get), \
+                mock.patch.object(fanart.config, 'fanart_api_key', 'k'):
+            self.movie()
+        self.assertEqual(calls, ['movies/603', 'movies/tt0133093'])

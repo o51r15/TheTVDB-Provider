@@ -13,6 +13,9 @@ with no order attached, so the order is part of the key:
 
 Keys without an order (v1.0.0's format) still parse, and are served in
 aired order.
+
+Movies are served by the same provider (see movies.py), under their own
+movie-<movieId> keys.
 """
 import logging
 import re
@@ -22,7 +25,7 @@ from datetime import date
 from flask import Blueprint, jsonify, request
 
 from .config import config, truthy
-from . import fanart, locale, mapping, tvdb
+from . import fanart, locale, mapping, movies, tvdb
 
 log = logging.getLogger(__name__)
 
@@ -48,47 +51,10 @@ def episode_key(episode_id, key_order=None):
     return 'ep-%s' % mapping.safe_rating_key(episode_id)
 
 
-# Outside ids for a show's Guid list. Seerr reads ids only from this list,
-# never from the combined guid string, and Kometa, Tautulli and the like
-# read it too. #21
-#
-# TheTVDB's remoteIds are picked by their numeric type, never by
-# sourceName: four types are all called "TheMovieDB.com" (10 movie, 12 TV,
-# 15 person, 28 collection), and a type 10 id would point Seerr at a film.
-# IMDb titles are type 2 (16 and 17 are people and companies).
-_GUID_SOURCES = (
-    # (scheme, TheTVDB type, valid id, setting)
-    ('imdb', 2, re.compile(r'^tt\d+$'), 'guid_imdb'),
-    ('tmdb', 12, re.compile(r'^\d+$'), 'guid_tmdb'),
-)
-
-
 def remote_guids(series_id, record=None):
-    """[{'id': 'imdb://tt...'}, {'id': 'tmdb://...'}, {'id': 'tvdb://...'}]
-
-    `record` is the extended series record (remoteIds) or a search row
-    (remote_ids); the base record carries neither, so it gives TheTVDB's
-    own id only. A source listed twice with different ids is left out
-    rather than guessed.
-    """
-    rows = []
-    if isinstance(record, dict):
-        rows = record.get('remoteIds') or record.get('remote_ids') or []
-    out = []
-    for scheme, kind, valid, setting in _GUID_SOURCES:
-        if not getattr(config, setting):
-            continue
-        found = set()
-        for row in rows if isinstance(rows, list) else []:
-            if isinstance(row, dict) and row.get('type') == kind:
-                value = mapping.text_of(row.get('id')).strip()
-                if valid.match(value):
-                    found.add(value)
-        if len(found) == 1:
-            out.append({'id': '%s://%s' % (scheme, found.pop())})
-    if config.guid_tvdb and series_id:
-        out.append({'id': 'tvdb://%s' % series_id})
-    return out
+    """A show's Guid list: IMDb, TMDB (TV ids, type 12) and TheTVDB.
+    See mapping.outside_guids."""
+    return mapping.outside_guids(series_id, record, mapping.TMDB_TV, config)
 
 
 # Season-type slugs are lowercase letters only (official, dvd, absolute,
@@ -924,15 +890,13 @@ def make_tv_provider(name, identifier, title):
     @bp.route('/', methods=['GET'])
     def manifest():
         schemes = [{'scheme': identifier}]
+        kinds = ([movies.MOVIE] if config.movies else []) + \
+            [SHOW, SEASON, EPISODE]
         return jsonify({'MediaProvider': {
             'identifier': identifier,
             'title': title,
             'version': config.version,
-            'Types': [
-                {'type': SHOW, 'Scheme': schemes},
-                {'type': SEASON, 'Scheme': schemes},
-                {'type': EPISODE, 'Scheme': schemes},
-            ],
+            'Types': [{'type': kind, 'Scheme': schemes} for kind in kinds],
             'Feature': [
                 {'type': 'metadata', 'key': '/library/metadata'},
                 {'type': 'match', 'key': '/library/metadata/matches'},
@@ -1246,6 +1210,15 @@ def make_tv_provider(name, identifier, title):
         except (TypeError, ValueError):
             mtype = 0
 
+        if mtype == movies.MOVIE:
+            if not config.movies:
+                return box([])
+            items = movies.match(hints, identifier)
+            start, size = paging()
+            if not hints.get('manual'):
+                items = items[:config.max_results]
+            return box(items[start:start + size], offset=start,
+                       total=len(items))
         if mtype == SHOW:
             return match_show(hints)
         if mtype == SEASON:
@@ -1258,6 +1231,18 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>', methods=['GET'])
     def metadata(rating_key):
+        movie_id = movies.parse_key(rating_key)
+        if movie_id:
+            if not config.movies:
+                return jsonify({'error': 'unrecognised rating key'}), 404
+            if upstream_down():
+                return unavailable()
+            record, translations = movies.load(movie_id)
+            if not record:
+                return not_found()
+            return box([movies.movie_to_item(record, identifier,
+                                             translations, movie_id)])
+
         kind, ident, season_no, korder = parse_key(rating_key)
 
         # A bad key is the caller's fault whatever the upstream is doing,
@@ -1349,6 +1334,9 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/children', methods=['GET'])
     def children(rating_key):
+        if movies.parse_key(rating_key):
+            # A movie has nothing under it.
+            return box([], total=0)
         kind, ident, season_no, korder = parse_key(rating_key)
         start, size = paging()
 
@@ -1404,6 +1392,8 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/grandchildren', methods=['GET'])
     def grandchildren(rating_key):
+        if movies.parse_key(rating_key):
+            return box([], total=0)
         kind, ident, _, _ = parse_key(rating_key)
         start, size = paging()
 
@@ -1441,12 +1431,17 @@ def make_tv_provider(name, identifier, title):
         times in a row for one series in the first test library - so it
         answers a container even when there is no art to give.
         """
+        movie_id = movies.parse_key(rating_key)
         kind, ident, season_no, key_order = parse_key(rating_key)
-        if kind is None:
+        if kind is None and not movie_id:
             return jsonify({'error': 'unrecognised rating key'}), 404
 
         art = []
-        if kind == 'episode':
+        if movie_id:
+            record = tvdb.movie_extended(movie_id) or tvdb.movie(movie_id)
+            if record:
+                art = movies.images(record, mapping.text_of(record.get('name')))
+        elif kind == 'episode':
             ep = tvdb.episode(ident)
             if ep:
                 art = episode_art(ep, mapping.text_of(ep.get('name')))
