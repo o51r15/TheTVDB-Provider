@@ -3254,6 +3254,335 @@ class OutageTest(unittest.TestCase):
             'type': 2, 'title': 'Lost'}).status_code, 503)
 
 
+class TmdbFallbackTest(unittest.TestCase):
+    """TMDB as a Fix Match source next to Plex, in TVDB_FALLBACK's order.
+    TMDB answers are scripted by path, shaped like TMDB's v3 API."""
+
+    ID = 'tv.plex.agents.custom.tvdb'
+    MID = 'tv.plex.agents.custom.tvdb.movies'
+
+    MATRIX = {
+        'id': 603, 'title': 'The Matrix', 'original_title': 'The Matrix',
+        'overview': 'Neo.', 'tagline': 'Welcome to the Real World.',
+        'release_date': '1999-03-30', 'runtime': 136,
+        'genres': [{'id': 28, 'name': 'Action'}],
+        'production_companies': [{'name': 'Village Roadshow Pictures'}],
+        'production_countries': [{'iso_3166_1': 'US',
+                                  'name': 'United States of America'}],
+        'belongs_to_collection': {'name': 'The Matrix Collection'},
+        'imdb_id': 'tt0133093', 'poster_path': '/p.jpg',
+        'backdrop_path': '/b.jpg',
+        'credits': {'cast': [{'name': 'Keanu Reeves', 'character': 'Neo',
+                              'profile_path': '/k.jpg'}],
+                    'crew': [{'name': 'Lana Wachowski', 'job': 'Director'},
+                             {'name': 'Lilly Wachowski', 'job': 'Screenplay'},
+                             {'name': 'Bill Pope', 'job': 'Cinematography'}]},
+        'images': {'posters': [{'file_path': '/p.jpg'},
+                               {'file_path': '/p2.jpg'}],
+                   'backdrops': [{'file_path': '/b.jpg'}],
+                   'logos': [{'file_path': '/l.png'}]},
+        'release_dates': {'results': [
+            {'iso_3166_1': 'US', 'release_dates': [
+                {'certification': '', 'type': 1},
+                {'certification': 'R', 'type': 3}]},
+            {'iso_3166_1': 'DE', 'release_dates': [
+                {'certification': '16', 'type': 3}]}]},
+        'external_ids': {'imdb_id': 'tt0133093'}}
+    BB = {
+        'id': 1396, 'name': 'Breaking Bad', 'original_name': 'Breaking Bad',
+        'overview': 'Walter.', 'first_air_date': '2008-01-20',
+        'episode_run_time': [45], 'networks': [{'name': 'AMC'}],
+        'genres': [{'name': 'Drama'}], 'origin_country': ['US'],
+        'poster_path': '/bb.jpg', 'backdrop_path': '/bbb.jpg',
+        'external_ids': {'imdb_id': 'tt0903747', 'tvdb_id': 81189},
+        'content_ratings': {'results': [{'iso_3166_1': 'US',
+                                         'rating': 'TV-MA'}]},
+        'aggregate_credits': {'cast': [{
+            'name': 'Bryan Cranston', 'profile_path': '/bc.jpg',
+            'roles': [{'character': 'Walter White'}]}]},
+        'credits': {'cast': [], 'crew': []},
+        'images': {'posters': [{'file_path': '/bb.jpg'}]},
+        'seasons': [{'season_number': 1, 'name': 'Season 1',
+                     'episode_count': 2, 'poster_path': '/s1.jpg',
+                     'air_date': '2008-01-20'},
+                    {'season_number': 0, 'name': 'Specials',
+                     'episode_count': 1}]}
+    SEASON1 = {'name': 'Season 1', 'poster_path': '/s1.jpg', 'episodes': [
+        {'episode_number': 1, 'name': 'Pilot', 'air_date': '2008-01-20',
+         'runtime': 58, 'still_path': '/e1.jpg', 'overview': 'Pilot.',
+         'crew': [{'job': 'Director', 'name': 'Vince Gilligan'}],
+         'guest_stars': [{'name': 'Max Arciniega', 'character': 'Krazy-8'}]},
+        {'episode_number': 2, 'name': "Cat's in the Bag...",
+         'air_date': '2008-01-27'}],
+        'images': {'posters': [{'file_path': '/s1.jpg'},
+                               {'file_path': '/s1b.jpg'}]}}
+
+    class Resp(object):
+        def __init__(self, status, body):
+            self.status_code, self.body = status, body
+
+        def json(self):
+            return self.body
+
+    def setUp(self):
+        from tvdb_provider import app as app_mod, plexmeta, series, tmdbmeta
+        self.tmdbmeta, self.plexmeta = tmdbmeta, plexmeta
+        self.calls, self.plex_posts = [], []
+        self.paths = {
+            'movie/603': self.MATRIX, 'tv/1396': self.BB,
+            'tv/1396/season/1': self.SEASON1,
+            'tv/1396/season/0': {'name': 'Specials', 'episodes': [
+                {'episode_number': 1, 'name': 'Chicks n Guns'}]},
+            'search/movie': {'results': [
+                {'id': 1729723, 'title': 'Yellow Mirror',
+                 'release_date': '2026-03-01'},
+                {'id': 555, 'title': 'Yellow Mirrors',
+                 'release_date': '2001-01-01'}]},
+            'search/tv': {'results': [{'id': 1396, 'name': 'Breaking Bad',
+                                       'first_air_date': '2008-01-20'}]},
+        }
+        test = self
+
+        class Session(object):
+            def get(self, url, params=None, headers=None, timeout=None):
+                path = url.split('/3/', 1)[1]
+                test.calls.append((path, dict(params or {}),
+                                   dict(headers or {})))
+                if path in test.paths:
+                    return test.Resp(200, test.paths[path])
+                return test.Resp(404, {})
+
+        class PlexSession(object):
+            def post(self, url, params=None, json=None, headers=None,
+                     timeout=None):
+                test.plex_posts.append(json)
+                return test.Resp(200, {'MediaContainer': {'Metadata': [{
+                    'ratingKey': '6a556817f2b72cb524f83c4c', 'type': 'movie',
+                    'guid': 'plex://movie/6a556817f2b72cb524f83c4c',
+                    'title': 'Yellow Mirror', 'year': 2026,
+                    'Guid': [{'id': 'tmdb://1729723'}]}]}})
+        tmdbmeta._cache.clear()
+        patches = [
+            mock.patch.object(tmdbmeta, '_session', Session()),
+            mock.patch.object(plexmeta, '_session', PlexSession()),
+            mock.patch.multiple(series.config, tmdb_key='eyJtest',
+                                tmdb_base='https://api.themoviedb.org/3',
+                                plex_token='', plex_fallback=True,
+                                fallback_order=['tmdb', 'plex'], movies=True,
+                                match_by_id_hint=True),
+            mock.patch.object(tvdb, 'login', lambda: True),
+            mock.patch.object(tvdb, 'search',
+                              lambda q, year=None, kind='series': []),
+            mock.patch.object(tvdb, 'search_remote_id', lambda rid: []),
+            mock.patch.object(tvdb, 'series_gone', lambda sid: False),
+            mock.patch.object(tvdb, 'movie_gone', lambda mid: False),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = app_mod.create_app().test_client()
+
+    def post(self, path='/tvdb/movies', **hints):
+        r = self.client.post(path + '/library/metadata/matches', json=hints)
+        return r.get_json()['MediaContainer'].get('Metadata', [])
+
+    def get(self, path, country='US'):
+        r = self.client.get(path, headers={'X-Plex-Country': country,
+                                           'X-Plex-Language': 'en-US'})
+        return r.status_code, r.get_json()
+
+    # -- break glass -------------------------------------------------
+
+    def test_fix_match_lists_tmdb_when_thetvdb_has_nothing(self):
+        got = self.post(type=1, title='Yellow Mirror', year=2026, manual=1)
+        self.assertEqual(got[0]['ratingKey'], 'tmdbm-1729723')
+        self.assertEqual(got[0]['score'], 81)
+        self.assertTrue(got[0]['summary'].startswith('[From TMDB] '))
+        self.assertEqual(got[0]['guid'], self.MID + '://movie/tmdbm-1729723')
+        self.assertLessEqual(got[1]['score'], 40)
+
+    def test_automatic_matches_never_ask_tmdb(self):
+        self.assertEqual(self.post(type=1, title='Yellow Mirror', year=2026),
+                         [])
+        self.assertEqual(self.calls, [])
+
+    def test_a_sure_thetvdb_match_keeps_tmdb_out(self):
+        with mock.patch.object(tvdb, 'search', lambda q, year=None,
+                               kind='series': [{'tvdb_id': '7',
+                                                'name': 'Yellow Mirror',
+                                                'year': '2026'}]):
+            got = self.post(type=1, title='Yellow Mirror', year=2026,
+                            manual=1)
+        self.assertEqual([i['ratingKey'] for i in got], ['movie-7'])
+        self.assertEqual(self.calls, [])
+
+    def test_off_or_no_key_means_no_tmdb(self):
+        from tvdb_provider import series
+        for change in ({'fallback_order': []}, {'fallback_order': ['plex']},
+                       {'tmdb_key': ''}):
+            with mock.patch.multiple(series.config, **change):
+                got = self.post(type=1, title='Yellow Mirror', year=2026,
+                                manual=1)
+            self.assertEqual(got, [])
+        self.assertEqual(self.calls, [])
+
+    # -- order -------------------------------------------------------
+
+    def test_the_first_source_fills_first(self):
+        from tvdb_provider import series
+        with mock.patch.multiple(series.config, plex_token='tok',
+                                 fallback_order=['tmdb', 'plex']):
+            got = self.post(type=1, title='Yellow Mirror', year=2026,
+                            manual=1)
+        # The same film from both: offered once, from TMDB.
+        self.assertEqual([i['ratingKey'] for i in got],
+                         ['tmdbm-1729723', 'tmdbm-555'])
+        with mock.patch.multiple(series.config, plex_token='tok',
+                                 fallback_order=['plex', 'tmdb']):
+            got = self.post(type=1, title='Yellow Mirror', year=2026,
+                            manual=1)
+        self.assertEqual(got[0]['ratingKey'], 'plex-6a556817f2b72cb524f83c4c')
+        self.assertEqual(got[0]['score'], 81)
+        self.assertEqual([i['ratingKey'] for i in got[1:]], ['tmdbm-555'])
+        self.assertLessEqual(got[1]['score'], 39)
+
+    def test_a_second_source_named_result_ranks_below_the_first(self):
+        from tvdb_provider import series
+        self.paths['search/movie'] = {'results': [
+            {'id': 77, 'title': 'Yellow Mirror', 'release_date': '2026-01-01'}]}
+        with mock.patch.multiple(series.config, plex_token='tok',
+                                 fallback_order=['plex', 'tmdb']):
+            got = self.post(type=1, title='Yellow Mirror', year=2026,
+                            manual=1)
+        self.assertEqual([(i['ratingKey'], i['score']) for i in got],
+                         [('plex-6a556817f2b72cb524f83c4c', 81),
+                          ('tmdbm-77', 80)])
+
+    def test_setting_parses(self):
+        from tvdb_provider import config as cfg
+        self.assertEqual(cfg._fallback_order(None), ['tmdb', 'plex'])
+        self.assertEqual(cfg._fallback_order(None, False), ['tmdb'])
+        self.assertEqual(cfg._fallback_order('Plex, tmdb'), ['plex', 'tmdb'])
+        self.assertEqual(cfg._fallback_order('plex,plex,bogus'), ['plex'])
+        self.assertEqual(cfg._fallback_order('off'), [])
+        self.assertEqual(cfg._fallback_order(''), [])
+
+    # -- serving -----------------------------------------------------
+
+    def test_a_tmdb_movie(self):
+        code, js = self.get('/tvdb/movies/library/metadata/tmdbm-603')
+        self.assertEqual(code, 200)
+        m = js['MediaContainer']['Metadata'][0]
+        self.assertEqual((m['title'], m['year'], m['contentRating']),
+                         ('The Matrix', 1999, 'R'))
+        self.assertEqual(m['duration'], 136 * 60000)
+        self.assertEqual(m['studio'], 'Village Roadshow Pictures')
+        self.assertEqual(m['Guid'], [{'id': 'imdb://tt0133093'},
+                                     {'id': 'tmdb://603'}])
+        self.assertEqual(m['Role'][0], {
+            'tag': 'Keanu Reeves', 'role': 'Neo', 'order': 1,
+            'thumb': 'https://image.tmdb.org/t/p/w300/k.jpg'})
+        self.assertEqual([d['tag'] for d in m['Director']], ['Lana Wachowski'])
+        self.assertEqual([w['tag'] for w in m['Writer']], ['Lilly Wachowski'])
+        self.assertNotIn('Producer', m)
+        self.assertEqual(m['thumb'], 'https://image.tmdb.org/t/p/original/p.jpg')
+        self.assertEqual(m['Collection'], [{'tag': 'The Matrix Collection'}])
+        code, js = self.get('/tvdb/movies/library/metadata/tmdbm-603', 'DE')
+        self.assertEqual(js['MediaContainer']['Metadata'][0]['contentRating'],
+                         'de/16')
+        code, js = self.get('/tvdb/movies/library/metadata/tmdbm-603', 'FR')
+        self.assertNotIn('contentRating', js['MediaContainer']['Metadata'][0])
+
+    def test_movie_images(self):
+        code, js = self.get('/tvdb/movies/library/metadata/tmdbm-603/images')
+        types = [i['type'] for i in js['MediaContainer']['Image']]
+        self.assertEqual(types, ['coverPoster', 'coverPoster', 'background',
+                                 'clearLogo'])
+
+    def test_a_tmdb_show_its_seasons_and_episodes(self):
+        code, js = self.get('/tvdb/library/metadata/tmdbs-1396?'
+                            'includeChildren=1')
+        show = js['MediaContainer']['Metadata'][0]
+        self.assertEqual((show['title'], show['contentRating'],
+                          show['studio']), ('Breaking Bad', 'TV-MA', 'AMC'))
+        self.assertEqual(show['Guid'], [{'id': 'imdb://tt0903747'},
+                                        {'id': 'tmdb://1396'},
+                                        {'id': 'tvdb://81189'}])
+        self.assertEqual(show['Role'][0]['role'], 'Walter White')
+        self.assertEqual([s['index'] for s in show['Children']['Metadata']],
+                         [0, 1])
+        code, js = self.get('/tvdb/library/metadata/tmdbs-1396-s1/children')
+        eps = js['MediaContainer']['Metadata']
+        self.assertEqual([(e['ratingKey'], e['index'], e['parentIndex'])
+                          for e in eps],
+                         [('tmdbs-1396-s1-e1', 1, 1), ('tmdbs-1396-s1-e2', 2, 1)])
+        self.assertEqual(eps[0]['grandparentGuid'],
+                         self.ID + '://show/tmdbs-1396')
+        self.assertEqual(eps[0]['Director'][0]['tag'], 'Vince Gilligan')
+        self.assertEqual(eps[0]['Role'][0]['role'], 'Krazy-8')
+        self.assertEqual(eps[0]['thumb'],
+                         'https://image.tmdb.org/t/p/original/e1.jpg')
+        code, js = self.get('/tvdb/library/metadata/tmdbs-1396-s1-e2')
+        self.assertEqual(js['MediaContainer']['Metadata'][0]['title'],
+                         "Cat's in the Bag...")
+        code, js = self.get('/tvdb/library/metadata/tmdbs-1396/grandchildren')
+        self.assertEqual(js['MediaContainer']['totalSize'], 3)
+        code, js = self.get('/tvdb/library/metadata/tmdbs-1396-s1/images')
+        self.assertEqual(len(js['MediaContainer']['Image']), 2)
+
+    def test_seasons_and_episodes_match_under_a_tmdb_show(self):
+        parent = self.ID + '://show/tmdbs-1396'
+        got = self.post('/tvdb', type=3, index=1, parentGuid=parent)
+        self.assertEqual(got[0]['ratingKey'], 'tmdbs-1396-s1')
+        got = self.post('/tvdb', type=4, index=2, parentIndex=1,
+                        grandparentGuid=parent)
+        self.assertEqual(got[0]['ratingKey'], 'tmdbs-1396-s1-e2')
+
+    def test_an_item_on_tmdb_matches_back_to_it(self):
+        got = self.post(type=1, title='The Matrix', year=1999,
+                        guid=self.MID + '://movie/tmdbm-603')
+        self.assertEqual((got[0]['ratingKey'], got[0]['score']),
+                         ('tmdbm-603', 100))
+        # ... but not when it doesn't fit the item any more.
+        got = self.post(type=1, title='Something Else', year=2020,
+                        guid=self.MID + '://movie/tmdbm-603')
+        self.assertEqual(got, [])
+
+    def test_keys_stay_on_their_own_provider(self):
+        self.assertEqual(self.get('/tvdb/library/metadata/tmdbm-603')[0], 404)
+        self.assertEqual(
+            self.get('/tvdb/movies/library/metadata/tmdbs-1396')[0], 404)
+        self.assertEqual(self.get('/tvdb/library/metadata/tmdbs-9')[0], 404)
+
+    def test_tmdb_items_work_while_thetvdb_is_down(self):
+        with mock.patch.object(tvdb, 'login', lambda: None):
+            code, _ = self.get('/tvdb/movies/library/metadata/tmdbm-603')
+        self.assertEqual(code, 200)
+
+    # -- the key -----------------------------------------------------
+
+    def test_a_read_access_token_goes_in_a_header(self):
+        self.get('/tvdb/movies/library/metadata/tmdbm-603')
+        path, params, headers = self.calls[0]
+        self.assertEqual(headers.get('Authorization'), 'Bearer eyJtest')
+        self.assertNotIn('api_key', params)
+
+    def test_a_v3_key_never_reaches_a_log_line(self):
+        import logging
+        import requests
+        from tvdb_provider import series
+
+        class Broken(object):
+            def get(self, url, params=None, headers=None, timeout=None):
+                full = requests.Request('GET', url, params=params).prepare()
+                raise requests.ConnectionError('failed: %s' % full.url)
+        with mock.patch.multiple(series.config, tmdb_key='abc123secret'), \
+                mock.patch.object(self.tmdbmeta, '_session', Broken()), \
+                self.assertLogs('tvdb_provider', level=logging.DEBUG) as logs:
+            self.assertIsNone(self.tmdbmeta.get('movie/1'))
+        self.assertNotIn('abc123secret', '\n'.join(logs.output))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
 

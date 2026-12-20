@@ -65,7 +65,9 @@ def _note_status(status):
 
 
 def searchable():
-    return bool(config.plex_token) and config.plex_fallback
+    # TVDB_PLEX_FALLBACK=false (the older switch) still turns Plex off.
+    return bool(config.plex_token) and config.plex_fallback and \
+        'plex' in config.fallback_order
 
 
 def plex_key(rating_key):
@@ -187,7 +189,7 @@ def match(hints, identifier):
     return rewrite(items, identifier)
 
 
-def fix_match_items(hints, identifier, after):
+def fix_match_items(hints, identifier, after, cap=None):
     """Plex's results for Fix Match, to list with TheTVDB's `after`.
 
     Marked in their summary and left out when they are the same title (by
@@ -198,7 +200,7 @@ def fix_match_items(hints, identifier, after):
     a 1984 film TheTVDB offered at 50) and below TheTVDB's own match.
     Anything else from Plex is a guess and stays at 40 or under.
     """
-    from .series import match_scores, SCORE_FLOOR
+    from .series import match_scores
     seen = set()
     for item in after:
         for guid in item.get('Guid') or []:
@@ -212,10 +214,22 @@ def fix_match_items(hints, identifier, after):
     query = mapping.clean_title(mapping.hint(hints, mapping.TITLE_KEYS))
     scores = match_scores([{'name': i.get('title'), 'year': i.get('year')}
                            for i in found], query, mapping.hint_year(hints))
+    return scored(found, scores, '[From Plex] ', cap)
+
+
+def scored(found, scores, mark, cap=None):
+    """A fallback source's Fix Match results, marked and scored: one named
+    like the title and within a year at most `cap` (81 unless set: above
+    TheTVDB's guesses, below a sure TheTVDB match), anything else a guess
+    at 40 or under. The second source gets a cap one lower, so the first
+    source's results list first."""
+    from .series import SCORE_FLOOR
+    top = SCORE_FLOOR - 1 if cap is None else cap
+    guess = 40 - (SCORE_FLOOR - 1 - top)
     for item, score in zip(found, scores):
-        item['summary'] = '[From Plex] %s' % (item.get('summary') or '')
-        item['score'] = min(SCORE_FLOOR - 1, score) if score > 50 else \
-            max(1, min(40, score - 10))
+        item['summary'] = mark + (item.get('summary') or '')
+        item['score'] = min(top, score) if score > 50 else \
+            max(1, min(guess, score - 10))
     return found
 
 

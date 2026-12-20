@@ -19,7 +19,7 @@ import re
 from flask import Flask, jsonify
 
 from .config import api_key_problem, config
-from . import plexmeta, fanart, series, tvdb
+from . import plexmeta, fanart, series, tmdbmeta, tvdb
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +81,10 @@ def create_app():
                         'title': config.movies_title}
                        if config.movies else None),
             'plexFallback': plexmeta.searchable(),
+            # Fix Match sources in order, only those with their key set.
+            'fallback': [n for n in config.fallback_order
+                         if {'plex': plexmeta.searchable,
+                             'tmdb': tmdbmeta.searchable}[n]()],
             'cache': tvdb.cache_stats(),
             'fanart': fanart.stats(),
             'selftest': '%s/selftest?q=<show>' % PATH,

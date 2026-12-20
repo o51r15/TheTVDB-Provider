@@ -27,7 +27,7 @@ from datetime import date
 from flask import Blueprint, jsonify, request
 
 from .config import config, truthy
-from . import fanart, locale, mapping, movies, plexmeta, tvdb
+from . import fanart, locale, mapping, movies, plexmeta, tmdbmeta, tvdb
 
 log = logging.getLogger(__name__)
 
@@ -1172,6 +1172,10 @@ def make_tv_provider(name, identifier, title, media='tv'):
         """A 404 for a key the other provider serves, else None."""
         if plexmeta.plex_key(rating_key):
             return None
+        if tmdbmeta.parse_key(rating_key):
+            if tmdbmeta.is_movie_key(rating_key) != serves_movies:
+                return jsonify({'error': 'unrecognised rating key'}), 404
+            return None
         if bool(movies.parse_key(rating_key)) != serves_movies:
             return jsonify({'error': 'unrecognised rating key'}), 404
         return None
@@ -1600,6 +1604,56 @@ def make_tv_provider(name, identifier, title, media='tv'):
             return jsonify({'error': 'Plex metadata unavailable'}), 503
         return jsonify(plexmeta.rewrite(data, identifier))
 
+    def tmdb_rematch(hints):
+        """An item already matched to TMDB's data, matched again by its
+        guid, if TMDB's item fits it; else None."""
+        found = tmdbmeta.rematch(hints, identifier)
+        if not found:
+            return None
+        item = found[0]
+        names = [mapping.text_of(item.get(f))
+                 for f in ('title', 'originalTitle') if item.get(f)]
+        if not fits_hints(names, item.get('year'), hints):
+            return None
+        item['score'] = 100
+        return [item]
+
+    def tmdb_serve(rating_key, tail=''):
+        """One of our TMDB items, answered from TMDB."""
+        wrong = not_ours(rating_key)
+        if wrong:
+            return wrong
+        start, size = paging()
+        status, items, total = tmdbmeta.answer(rating_key, tail, identifier,
+                                               start, size)
+        if status == 404:
+            return not_found()
+        if status != 200:
+            return jsonify({'error': 'TMDB unavailable'}), 503
+        if tail == '/images':
+            return jsonify({'MediaContainer': {
+                'offset': 0, 'totalSize': len(items), 'identifier': identifier,
+                'size': len(items), 'Image': items}})
+        offset = start if tail in ('/children', '/grandchildren') else 0
+        return box(items, offset=offset, total=total)
+
+    # Fix Match sources by name, tried in TVDB_FALLBACK's order.
+    sources = {'plex': plexmeta, 'tmdb': tmdbmeta}
+
+    def fallback_items(hints, items):
+        """The fallback sources' results, in order: the first source's
+        named results cap at 81, the next one's at 80, and a title one
+        source already offered isn't offered again by the next."""
+        extra, rank = [], 0
+        for name in config.fallback_order:
+            source = sources[name]
+            if not source.searchable():
+                continue
+            extra += source.fix_match_items(hints, identifier, items + extra,
+                                            cap=SCORE_FLOOR - 1 - rank)
+            rank += 1
+        return extra
+
     @bp.route('/library/metadata/matches', methods=['POST'])
     def matches():
         hints = request.get_json(silent=True) or {}
@@ -1621,8 +1675,13 @@ def make_tv_provider(name, identifier, title, media='tv'):
             from_plex = plexmeta.season_or_episode(hints, identifier)
             if from_plex is not None:
                 return box(from_plex)
+            from_tmdb = tmdbmeta.season_or_episode(hints, identifier)
+            if from_tmdb is not None:
+                return box(from_tmdb)
         if mtype in (movies.MOVIE, SHOW):
             again = plex_rematch(hints)
+            if again is None:
+                again = tmdb_rematch(hints)
             if again is not None:
                 return box(again)
 
@@ -1638,12 +1697,12 @@ def make_tv_provider(name, identifier, title, media='tv'):
             else:
                 items = match_show(hints)
             # Fix Match only, and only when TheTVDB has no sure match: a
-            # title TheTVDB has is never offered from Plex, so a library
-            # using this agent gets TheTVDB's data wherever there is any.
+            # title TheTVDB has is never offered from Plex or TMDB, so a
+            # library using this agent gets TheTVDB's data wherever there
+            # is any.
             if truthy(hints.get('manual')) and not any(
                     i.get('score', 0) >= SCORE_FLOOR for i in items):
-                items = items + plexmeta.fix_match_items(hints, identifier,
-                                                         items)
+                items = items + fallback_items(hints, items)
                 items.sort(key=lambda i: -i.get('score', 0))
             # Paged after the automatic-match cap, with the true size: cut
             # to the page first, every page after the first came back empty.
@@ -1663,6 +1722,8 @@ def make_tv_provider(name, identifier, title, media='tv'):
         key = plexmeta.plex_key(rating_key)
         if key:
             return plex_proxy(key)
+        if tmdbmeta.parse_key(rating_key):
+            return tmdb_serve(rating_key)
         wrong = not_ours(rating_key)
         if wrong:
             return wrong
@@ -1772,6 +1833,8 @@ def make_tv_provider(name, identifier, title, media='tv'):
             return wrong
         if plexmeta.plex_key(rating_key):
             return plex_proxy(plexmeta.plex_key(rating_key), '/children')
+        if tmdbmeta.parse_key(rating_key):
+            return tmdb_serve(rating_key, '/children')
         if movies.parse_key(rating_key):
             # A movie has nothing under it.
             return box([], total=0)
@@ -1836,6 +1899,8 @@ def make_tv_provider(name, identifier, title, media='tv'):
         if plexmeta.plex_key(rating_key):
             return plex_proxy(plexmeta.plex_key(rating_key),
                               '/grandchildren')
+        if tmdbmeta.parse_key(rating_key):
+            return tmdb_serve(rating_key, '/grandchildren')
         if movies.parse_key(rating_key):
             return box([], total=0)
         kind, ident, _, _ = parse_key(rating_key)
@@ -1866,6 +1931,8 @@ def make_tv_provider(name, identifier, title, media='tv'):
     def extras(rating_key):
         if plexmeta.plex_key(rating_key):
             return plex_proxy(plexmeta.plex_key(rating_key), '/extras')
+        if tmdbmeta.parse_key(rating_key):
+            return box([], total=0)
         # Plex asks every show for extras; an empty container beats a 404.
         return box([], total=0)
 
@@ -1879,6 +1946,8 @@ def make_tv_provider(name, identifier, title, media='tv'):
         """
         if plexmeta.plex_key(rating_key):
             return plex_proxy(plexmeta.plex_key(rating_key), '/images')
+        if tmdbmeta.parse_key(rating_key):
+            return tmdb_serve(rating_key, '/images')
         wrong = not_ours(rating_key)
         if wrong:
             return wrong

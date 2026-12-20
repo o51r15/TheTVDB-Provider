@@ -43,6 +43,24 @@ def _str(name, default=''):
     return default if val is None else val
 
 
+FALLBACK_SOURCES = ('tmdb', 'plex')
+
+
+def _fallback_order(raw, plex_allowed=True):
+    """TVDB_FALLBACK as a list of sources, in order, no repeats.
+
+    Unset: TMDB then Plex, with TVDB_PLEX_FALLBACK=false (the older
+    switch) still leaving Plex out. Unknown names are ignored."""
+    if raw is None:
+        return [s for s in FALLBACK_SOURCES if s != 'plex' or plex_allowed]
+    out = []
+    for name in raw.replace(';', ',').split(','):
+        name = name.strip().lower()
+        if name in FALLBACK_SOURCES and name not in out:
+            out.append(name)
+    return out
+
+
 def _int(name, default):
     """An int setting that falls back instead of killing the process.
 
@@ -229,6 +247,16 @@ class Config(object):
     plex_fallback = _bool('TVDB_PLEX_FALLBACK', True)
     plex_base = _str('PLEX_METADATA_BASE',
                      'https://metadata.provider.plex.tv')
+    # TMDB's metadata, the other Fix Match source (see tmdbmeta.py): its
+    # v3 API Key or v4 API Read Access Token.
+    tmdb_key = _str('TMDB_API_KEY', '').strip()
+    tmdb_base = _str('TMDB_API_BASE', 'https://api.themoviedb.org/3')
+    # Which of the two Fix Match uses, in order: the first one's results
+    # list first, and a title both have is offered once, from the first.
+    # "tmdb,plex" (the default), "plex,tmdb", "plex", "tmdb" or "off". A
+    # source without its key (TMDB_API_KEY, PLEX_TOKEN) is skipped.
+    fallback_order = _fallback_order(os.environ.get('TVDB_FALLBACK'),
+                                     plex_fallback)
 
     # --- service ---
     log_level = _str('TVDB_LOG_LEVEL', 'INFO')
