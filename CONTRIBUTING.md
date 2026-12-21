@@ -44,7 +44,7 @@ there is no shared development key to hand out.
 python3 tests/test_provider.py
 ```
 
-Upstream is stubbed, so no API key is needed to run them.
+TheTVDB, TMDB, fanart.tv and Plex are stubbed, so no key is needed. There are about 250 tests, covering among other things the config fallbacks, the many names Plex uses for the same hint, id hints and ids from other agents, match scores, artwork language ranking, fanart.tv being down, the outside ids, the cache and the cache file (a restart, a damaged file, a folder it can't write to), episode orders in keys, movies, and the Fix Match fallback. The language and country tests check every code in the lookup tables against TheTVDB's own list, so a wrong code fails the build.
 
 **Every test in here was written against a bug that actually happened.** That
 is the bar for new ones too: if you're fixing something, add the test that
@@ -60,16 +60,16 @@ anywhere with nothing installed.
 These are the constraints that shaped the design. Changing them is fine, but
 know what you're trading:
 
-- **Never turn an upstream failure into an empty success.** Plex reads an
+- Never turn an upstream failure into an empty success. Plex reads an
   empty `200` as authoritative and writes permanent `local://` stubs. Return
   `503` or `404` instead.
-- **One gunicorn worker, many threads.** The cache and single-flight are
+- One gunicorn worker, many threads. The cache and single-flight are
   in-process; a second worker is a second cache. The `Dockerfile` explains
   this at the point where it matters.
-- **Credentials never get logged, echoed, or written to disk.** If a change
+- Credentials never get logged, echoed, or written to disk. If a change
   would put `TVDB_API_KEY` or `TVDB_PIN` into a response or a log line at any
   level, it doesn't go in.
-- **Season types come from TheTVDB, not from a hardcoded list.** `/orders`
+- Season types come from TheTVDB, not from a hardcoded list. `/orders`
   reads them live. Don't reintroduce a static table.
 
 ## Pull requests

@@ -173,7 +173,7 @@ class Config(object):
     # --- provider identity ---
     identifier = _str('TVDB_IDENTIFIER', 'tv.plex.agents.custom.tvdb')
     title = _str('TVDB_TITLE', 'TheTVDB')
-    version = _str('TVDB_VERSION', '1.3.2')
+    version = _str('TVDB_VERSION', '1.4.0')
 
     # --- ordering ---
     # Each show lists its orders to Plex and Plex picks one per show, so
