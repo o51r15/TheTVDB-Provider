@@ -1282,6 +1282,16 @@ class EpisodeOrderTest(unittest.TestCase):
         return [m.get('Guid') for m in
                 response.get_json()['MediaContainer'].get('Metadata', [])]
 
+    def test_match_body_that_is_not_an_object_is_no_hints(self):
+        # Found by the stress test, 2026-12-20: a JSON string, list or
+        # number as the body was a 500 ('str' has no .get).
+        for body in ('"x"', '[1, 2]', '5', 'null', 'not json'):
+            for path in ('/tvdb', '/tvdb/movies'):
+                response = self.client.post(
+                    path + '/library/metadata/matches', data=body,
+                    content_type='application/json')
+                self.assertEqual(response.status_code, 200, (path, body))
+
     def test_show_carries_its_tvdb_guid(self):
         # Seerr reads ids from Guid only, so check what Plex really gets
         # on both the metadata and the match answers. #21

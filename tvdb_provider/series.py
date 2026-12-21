@@ -1657,6 +1657,10 @@ def make_tv_provider(name, identifier, title, media='tv'):
     @bp.route('/library/metadata/matches', methods=['POST'])
     def matches():
         hints = request.get_json(silent=True) or {}
+        if not isinstance(hints, dict):
+            # Valid JSON that isn't an object ("x", [1], 5) is no hints,
+            # not a 500.
+            hints = {}
         if not hints:
             hints = request.form.to_dict() or request.args.to_dict()
         log.debug('[%s] match hints: %s', name, hints)
