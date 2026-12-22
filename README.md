@@ -101,7 +101,9 @@ Plex Media Server 1.43.0 or later, a TheTVDB v4 API key, and Docker (x86-64 or A
 
 ## Related projects
 
-[TVmaze-Provider](https://github.com/o51r15/TVmaze-Provider) does the same for TVmaze, with no API key needed. [Fanart.tv-Provider](https://github.com/o51r15/Fanart.tv-Provider) is retired; fanart.tv is built into this one.
+[TVmaze-Provider](https://github.com/o51r15/TVmaze-Provider) does the same for TVmaze, with no API key needed. [Fanart.tv-Provider](https://github.com/o51r15/Fanart.tv-Provider) is retired; fanart.tv is built into this one. On Unraid, install it from the Apps tab through [unraid-templates](https://github.com/o51r15/unraid-templates).
+
+More tools for Plex, Sonarr, Radarr and home servers are on [projects.sickbot.org](https://projects.sickbot.org/).
 
 ## Contributing
 
