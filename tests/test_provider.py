@@ -3121,6 +3121,55 @@ class ShowSearchTest(unittest.TestCase):
         self.assertEqual(got[0], ('show-368318', 75))
         self.assertEqual(self.match('Ghost Game', 2024), [])
 
+    def test_a_written_out_umlaut_is_the_same_name(self):
+        # German allows "ae", "oe", "ue" for the umlauts, and file names
+        # from ASCII-only days are written that way. The name compared
+        # as different, so the show scored as a guess (50) and stayed
+        # unmatched.
+        self.answers[('Loewenzahn', None)] = [
+            self.row(1, 'Löwenzahn', 1981)]
+        self.assertEqual(self.match('Loewenzahn'), [('show-1', 100)])
+        self.assertEqual(self.searched, [('Loewenzahn', None)])
+
+    def test_a_written_out_umlaut_is_searched_with_the_umlaut(self):
+        # Nothing comes back for the two-letter spelling.
+        self.answers[('Türkisch für Anfänger', None)] = [
+            self.row(2, 'Türkisch für Anfänger', 2006)]
+        self.assertEqual(self.match('Tuerkisch fuer Anfaenger', 2006),
+                         [('show-2', 100)])
+
+    def test_a_written_out_eszett_is_searched_after_the_umlauts(self):
+        # "ss" is more often a real "ss": the umlauts alone go first.
+        self.answers[('Großstadtrevier', None)] = [
+            self.row(3, 'Großstadtrevier', 1986)]
+        self.assertEqual(self.match('Grossstadtrevier'), [('show-3', 100)])
+        self.answers[('Schloß Müller', None)] = [
+            self.row(4, 'Schloß Müller', 1990)]
+        self.searched.clear()
+        self.assertEqual(self.match('Schloss Mueller'), [('show-4', 100)])
+        self.assertEqual(self.searched[1:], [('Schloss Müller', None),
+                                             ('Schloß Müller', None)])
+
+    def test_an_umlaut_search_result_still_has_to_be_named(self):
+        # "Duell" has no umlaut. Searched as "Düll" it may find something,
+        # which is another show and stays a guess.
+        self.answers[('Das Düll', None)] = [self.row(5, 'Dülmen', 1999)]
+        self.assertEqual(self.match('Das Duell'), [])
+        self.assertEqual(self.match('Das Duell', manual=True), [])
+
+    def test_only_likely_umlauts_are_put_back(self):
+        from tvdb_provider.series import umlaut_spellings
+        for title in ('Blue Bloods', 'Feuer und Flamme', 'Die Quelle',
+                      'Michael', 'Die Mauer', 'Joe', 'Sturm'):
+            self.assertEqual(umlaut_spellings(title), [], title)
+        self.assertEqual(umlaut_spellings('Maenner'), ['Männer'])
+        self.assertEqual(umlaut_spellings('OEDLAND'), ['ÖDLAND'])
+        self.assertEqual(umlaut_spellings('Die Strasse'), ['Die Straße'])
+        # Some of them only when all of them found nothing.
+        self.assertEqual(umlaut_spellings('Duell der Maenner'),
+                         ['Düll der Männer', 'Düll der Maenner',
+                          'Duell der Männer'])
+
     def test_an_ampersand_is_searched_as_a_space(self):
         self.answers[('Sex Drugs Rock Roll', None)] = [
             self.row(283345, 'Sex&Drugs&Rock&Roll', 2015)]

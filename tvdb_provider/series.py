@@ -18,6 +18,7 @@ Movies are a second provider from the same server, at /tvdb/movies with
 their own identifier (see movies.py and make_tv_provider), under
 movie-<movieId> keys.
 """
+import itertools
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -755,14 +756,27 @@ def show_folder(path):
     return parts[-2] if len(parts) >= 2 else ''
 
 
+# A German specialty: "ä", "ö", "ü" may be written "ae", "oe", "ue", and
+# "ß" as "ss". That is where the umlauts come from (the dots began as a
+# small "e" written above the vowel), and it is still the accepted
+# spelling wherever the letters are unavailable: typewriters, ASCII-only
+# systems and, from that time on, many file and folder names. So
+# "Loewenzahn" is a valid spelling of TheTVDB's "Löwenzahn", and both are
+# the same name. casefold() already reads "ß" as "ss".
+UMLAUT_FOLD = str.maketrans({'ä': 'ae', 'ö': 'oe', 'ü': 'ue'})
+UMLAUT_PAIR_RE = re.compile(r'ae|oe|ue|ss', re.I)
+UMLAUT_OF = {'ae': 'ä', 'oe': 'ö', 'ue': 'ü'}
+
+
 def _comparable(text):
     """A title reduced to letters and digits, for 'is this the same name'.
 
     Letters in any script count: Japanese, Korean or Cyrillic titles used
     to reduce to '' here, and '' equalled every other non-Latin name.
+    A German umlaut equals its two-letter spelling (see UMLAUT_FOLD).
     """
     text = unicodedata.normalize('NFKC', mapping.text_of(text)).casefold()
-    return re.sub(r'[\W_]+', '', text)
+    return re.sub(r'[\W_]+', '', text.translate(UMLAUT_FOLD))
 
 
 TRAILING_TAG_RE = re.compile(r'\s*\([^()]*\)\s*$')
@@ -856,6 +870,58 @@ def _year_distance(row, year):
     return abs(found - int(year))
 
 
+def umlaut_spellings(query, limit=4):
+    """A title with its written-out German umlauts put back, for searching:
+    "Loewenzahn" -> "Löwenzahn". At most `limit` spellings, likeliest
+    first; [] when the title has nothing to put back.
+
+    Not every "ae", "oe", "ue" is an umlaut. Left alone: a pair that ends
+    a word ("Blue", "Joe"), "ue" after q, a or e ("Quelle", "Mauer",
+    "Feuer"), and "-ael" ending a word ("Michael"). What is left can still
+    be wrong ("Duell"), which only costs a search that finds nothing: the
+    result is compared with the title like any other.
+
+    "ss" is its own case, because far more titles have a real "ss" than
+    one standing in for "ß": the umlauts alone are tried before the
+    spelling with "ß" as well. With two or three umlauts, the spellings
+    with only some of them put back follow ("Duell der Maenner").
+    """
+    umlauts, eszetts = [], []
+    for found in UMLAUT_PAIR_RE.finditer(query):
+        at, pair = found.start(), found.group().lower()
+        before = query[at - 1].lower() if at else ''
+        after = query[at + 2:at + 4]
+        if pair == 'ss':
+            if before.isalpha():        # no word starts with "ß"
+                eszetts.append((at, 'ß'))
+            continue
+        if not after[:1].isalpha():
+            continue
+        if pair == 'ue' and before in ('q', 'a', 'e', 'ä'):
+            continue
+        if pair == 'ae' and after[:1].lower() == 'l' and \
+                not after[1:2].isalpha():
+            continue
+        umlaut = UMLAUT_OF[pair]
+        umlauts.append((at, umlaut.upper() if found.group()[0].isupper()
+                        else umlaut))
+
+    def spelled(places):
+        text = query
+        for at, letter in sorted(places, reverse=True):
+            text = text[:at] + letter + text[at + 2:]
+        return text
+
+    out = []
+    for places in [umlauts, umlauts + eszetts] + [
+            list(some) for size in (2, 1) if size < len(umlauts) <= 3
+            for some in itertools.combinations(umlauts, size)]:
+        text = spelled(places)
+        if text != query and text not in out:
+            out.append(text)
+    return out[:limit]
+
+
 def _title_parts(query):
     """The pieces of a long title, most specific first: "Star Wars:
     Episode VII - The Force Awakens" -> The Force Awakens, then Star Wars
@@ -887,8 +953,10 @@ def title_search(query, year=None, kind='series'):
     Bel-Air" finds nothing where "Fresh Prince of Bel-Air" finds it, and
     "The Girl Who Kicked the Hornet's Nest" nothing where "The Girl Who
     Kicked the Hornet's" finds it. With still nothing named, the title is
-    searched without its leading article, then without its last one, two,
-    three words, and only a title whose name is the whole query counts.
+    searched with its German umlauts put back ("Loewenzahn" as
+    "Löwenzahn", see umlaut_spellings), without its leading article,
+    then without its last one, two, three words, and only a title whose
+    name is the whole query counts.
     A long title that finds nothing at all is tried in pieces (the part
     after a colon or dash first), keeping only rows whose name contains
     every piece and, with a year, are within a year of it.
@@ -926,7 +994,9 @@ def title_search(query, year=None, kind='series'):
         # folder year that is simply wrong doesn't cost the whole search.
         rows = near + rows + anyyear
     if not any(named(r) for r in rows):
-        variants = []
+        # TheTVDB finds "Löwenzahn" for neither "Loewenzahn" nor a part
+        # of it, so the umlauts are put back first.
+        variants = umlaut_spellings(query)
         bare = LEADING_ARTICLE_RE.sub('', query)
         if bare != query and len(bare) >= 3:
             variants.append(bare)
