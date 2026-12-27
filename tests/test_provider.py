@@ -3642,10 +3642,6 @@ class TmdbFallbackTest(unittest.TestCase):
         self.assertNotIn('abc123secret', '\n'.join(logs.output))
 
 
-if __name__ == '__main__':
-    unittest.main(verbosity=2)
-
-
 class MovieTest(unittest.TestCase):
     """Movies from the same provider at the same address (type 1)."""
 
@@ -4487,3 +4483,6 @@ class PlexFallbackTest(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertEqual(self.post_params, [{}, {}])
 
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
