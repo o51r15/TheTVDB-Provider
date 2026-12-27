@@ -92,6 +92,14 @@ def _headers():
     return headers
 
 
+def _label(path):
+    """A path for the log, with the key taken out (a key of your own may
+    be private)."""
+    path = path.split('?')[0]
+    return path.replace(config.metamirror_key, '<key>') \
+        if config.metamirror_key else path
+
+
 def _call(method, path, body=None, params=None):
     """One request -> JSON (dict), None for a 404. Raises Unavailable.
 
@@ -108,7 +116,7 @@ def _call(method, path, body=None, params=None):
             resp = _session.get(url, params=params, headers=_headers(),
                                 timeout=config.timeout)
     except requests.RequestException as err:
-        log.info('metamirror %s failed: %s', path.split('?')[0],
+        log.info('metamirror %s failed: %s', _label(path),
                  type(err).__name__)
         _stop(PAUSE, 'unreachable')
         raise Unavailable()
@@ -125,7 +133,7 @@ def _call(method, path, body=None, params=None):
         _stop(PAUSE_MAX, 'refused METAMIRROR_KEY (%s)' % resp.status_code)
         raise Unavailable()
     if resp.status_code != 200:
-        log.info('metamirror %s answered %s', path.split('?')[0],
+        log.info('metamirror %s answered %s', _label(path),
                  resp.status_code)
         _stop(PAUSE, 'answered %s' % resp.status_code)
         raise Unavailable()

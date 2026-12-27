@@ -12,6 +12,8 @@ import os
 import sys
 import time
 import unittest
+
+import requests
 from unittest import mock
 
 # Defaults left alone so the TTL-tier assertions mean something; the
@@ -5217,6 +5219,19 @@ class MetamirrorRouteTest(unittest.TestCase):
         with mock.patch.object(series.config, 'metamirror_enrich', False):
             self.assertFalse(enrich.tmdb_available())
             self.assertIsNone(enrich.tmdb_details('tv', '1396'))
+
+    def test_the_key_never_reaches_the_log(self):
+        class Down(object):
+            def get(self, *a, **k):
+                raise requests.ConnectionError('https://x/p/mm_test/...')
+            post = get
+        with mock.patch.object(self.mmtmdb, '_session', Down()), \
+                self.assertLogs('tvdb_provider.mmtmdb', 'INFO') as logs:
+            self.assertEqual(self.post(type=1, title='Yellow Mirror',
+                                       year=2026, manual=1), [])
+        text = '\n'.join(logs.output)
+        self.assertIn('<key>', text)
+        self.assertNotIn(self.KEY, text)
 
     def test_health_names_the_route(self):
         r = self.client.get('/health').get_json()
