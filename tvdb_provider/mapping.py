@@ -620,6 +620,16 @@ def outside_guids(ident, record=None, tmdb_type=TMDB_TV, settings=None):
     return out
 
 
+# Plex's own agents tag the US as "United States"; TheTVDB names it in
+# full, which would give the same country two filter entries in a library.
+COUNTRY_ALIASES = {'United States of America': 'United States'}
+
+
+def country_tag(name):
+    name = text_of(name).strip()
+    return COUNTRY_ALIASES.get(name, name)
+
+
 def tags_from(record, key, limit=None):
     """A Plex tag array (Genre, Country, ...) from a TVDB list field."""
     values = record.get(key)

@@ -61,6 +61,13 @@ def _fallback_order(raw, plex_allowed=True):
     return out
 
 
+def _bool_renamed(name, old_name, default=False):
+    """A switch under its current name, else the name it had before."""
+    if os.environ.get(name) is not None:
+        return _bool(name, default)
+    return _bool(old_name, default)
+
+
 def _int(name, default):
     """An int setting that falls back instead of killing the process.
 
@@ -218,12 +225,17 @@ class Config(object):
     # call per season plus one per language it has text in, cached a day.
     # Set false for plain "Season N" titles and no season summaries.
     season_titles = _bool('TVDB_SEASON_TITLES', True)
-    # Theme music from Plex's own theme library, which is keyed by the
-    # TheTVDB id. Each show is checked at most once a week. Off by default
-    # from 1.3.1: as of December 2026 tvthemes.plexapp.com answers every
-    # outside request with a Cloudflare block page, so the check only ever
-    # finds "no theme". Turn it on if Plex opens the library up again.
-    theme_music = _bool('TVDB_THEME_MUSIC', False)
+    # Each episode also lists the show's main cast (the actors TheTVDB
+    # marks as featured), as Plex's own TV agent does, before its guest
+    # stars. No extra calls. Set false for guest stars only.
+    episode_main_cast = _bool('TVDB_EPISODE_MAIN_CAST', True)
+    # Theme music from Plex's own theme library. Since December 2026
+    # tvthemes.plexapp.com refuses plain requests, but Plex's metadata
+    # service hands out a signed link to the same file for each show, so
+    # with PLEX_TOKEN set the theme comes that way (see enrich.py). On by
+    # default from 1.5.0; without a token there's nothing to fetch.
+    # PLEX_THEME_MUSIC; TVDB_THEME_MUSIC, its old name, still works.
+    theme_music = _bool_renamed('PLEX_THEME_MUSIC', 'TVDB_THEME_MUSIC', True)
     theme_base = _str('TVDB_THEME_BASE', 'https://tvthemes.plexapp.com')
     max_cast = _int('TVDB_MAX_CAST', 40)
     cast_image_type = _str('TVDB_CAST_IMAGE_TYPE', 'character')
@@ -263,6 +275,23 @@ class Config(object):
     # source without its key (TMDB_API_KEY, PLEX_TOKEN) is skipped.
     fallback_order = _fallback_order(os.environ.get('TVDB_FALLBACK'),
                                      plex_fallback)
+    # What TheTVDB doesn't have, from the sources that do (see enrich.py).
+    # Each setting is named for its source, which needs its own key.
+    # Ratings: PLEX_RATINGS, the IMDb, Rotten Tomatoes and TMDB ratings
+    # Plex's own agents show (needs PLEX_TOKEN); TMDB_RATINGS, TMDB's own
+    # rating, used when Plex has none for a title, and for episodes in
+    # aired order (needs TMDB_API_KEY).
+    plex_ratings = _bool('PLEX_RATINGS', True)
+    tmdb_ratings = _bool('TMDB_RATINGS', True)
+    rating_sources = [name for name, on in (('plex', plex_ratings),
+                                            ('tmdb', tmdb_ratings)) if on]
+    # A tagline for shows and movies, from TMDB (needs TMDB_API_KEY).
+    tmdb_taglines = _bool('TMDB_TAGLINES', True)
+    # Movie reviews by TMDB's users (needs TMDB_API_KEY), shown in Plex's
+    # Reviews row; at most TMDB_REVIEWS_MAX, each cut to about 700
+    # characters with a link to the full review.
+    tmdb_reviews = _bool('TMDB_REVIEWS', True)
+    tmdb_reviews_max = _int('TMDB_REVIEWS_MAX', 5)
 
     # --- service ---
     log_level = _str('TVDB_LOG_LEVEL', 'INFO')

@@ -469,6 +469,16 @@ def season_extended(season_id):
     return data if isinstance(data, dict) else None
 
 
+def country_names():
+    """TheTVDB's country ids -> English names ('usa' -> 'United States')."""
+    data = get_json('countries', ttl=config.static_cache_ttl)
+    out = {}
+    for row in data if isinstance(data, list) else []:
+        if isinstance(row, dict) and row.get('id') and row.get('name'):
+            out[str(row['id']).lower()] = str(row['name'])
+    return out
+
+
 def season_translation(season_id, lang):
     data = get_json('seasons/%s/translations/%s' % (season_id, lang))
     return data if isinstance(data, dict) else None

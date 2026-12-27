@@ -151,9 +151,24 @@ def movie_to_item(record, identifier, translations=None, movie_id=None):
     genres = mapping.tags_from(record, 'genres')
     if genres:
         item['Genre'] = genres
-    countries = mapping.tags_from(record, 'production_countries')
+    countries = [{'tag': mapping.country_tag(c['tag'])} for c in
+                 mapping.tags_from(record, 'production_countries')]
+    if not countries:
+        from .series import show_country
+        origin = show_country(record)
+        countries = [{'tag': origin}] if origin else []
     if countries:
         item['Country'] = countries
+    from . import enrich
+    found = enrich.ratings('movie', None, record)
+    if found:
+        item['Rating'] = found
+    tagline = enrich.tagline('movie', record)
+    if tagline:
+        item['tagline'] = tagline
+    found = enrich.reviews(record)
+    if found:
+        item['Review'] = found
     item.update(mapping.people_by_job(record))
 
     art = images(record, title)

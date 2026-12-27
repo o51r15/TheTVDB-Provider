@@ -189,6 +189,49 @@ def match(hints, identifier):
     return rewrite(items, identifier)
 
 
+def record_by_guid(kind, guid):
+    """Plex's own record for an outside id ('tvdb://81189', 'tmdb://11307'),
+    as Plex's metadata service has it, or None.
+
+    The service's match search takes an outside id as the only hint and
+    answers with the one title it belongs to; the record is then read by
+    Plex's key. The record has to list the same id in its Guids, so a near
+    miss is never taken. Needs PLEX_TOKEN (the match search does). Used
+    for what TheTVDB lacks (ratings, a theme song), not for matching.
+    """
+    if not config.plex_token or not guid:
+        return None
+    body = {'type': 1 if kind == 'movie' else 2, 'guid': guid}
+    try:
+        resp = _session.post(_url('/library/metadata/matches'), json=body,
+                             headers=_headers(), timeout=config.timeout)
+    except requests.RequestException as err:
+        log.info('Plex metadata lookup %s failed: %s', guid,
+                 type(err).__name__)
+        return None
+    if resp.status_code != 200:
+        _note_status(resp.status_code)
+        return None
+    try:
+        rows = (resp.json().get('MediaContainer') or {}).get('Metadata') or []
+    except ValueError:
+        return None
+    for row in rows[:1]:
+        found = _PLEX_GUID_RE.match(mapping.text_of(row.get('guid')))
+        if not found or found.group(1) != kind:
+            continue
+        status, data = get('/library/metadata/%s' % found.group(2))
+        if status != 200 or not isinstance(data, dict):
+            return None
+        items = (data.get('MediaContainer') or {}).get('Metadata') or []
+        record = items[0] if items and isinstance(items[0], dict) else None
+        if record and guid in [mapping.text_of(g.get('id')) for g in
+                               record.get('Guid') or []
+                               if isinstance(g, dict)]:
+            return record
+    return None
+
+
 def fix_match_items(hints, identifier, after, cap=None):
     """Plex's results for Fix Match, to list with TheTVDB's `after`.
 

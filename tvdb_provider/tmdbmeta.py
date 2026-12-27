@@ -352,6 +352,14 @@ def movie_to_item(record, identifier):
     credits = record.get('credits') or {}
     item.update(_people(credits.get('cast'), credits.get('crew')))
     _art(item, record.get('poster_path'), record.get('backdrop_path'))
+    from . import enrich        # enrich imports this module
+    ids = {'remoteIds': [{'id': str(tmdb_id), 'type': mapping.TMDB_MOVIE}]}
+    found = enrich.ratings('movie', None, ids)
+    if found:
+        item['Rating'] = found
+    found = enrich.reviews(ids)
+    if found:
+        item['Review'] = found
     return item
 
 
@@ -391,6 +399,12 @@ def show_to_item(record, identifier, with_seasons=False):
     item.update(_people(agg.get('cast') or credits.get('cast'),
                         credits.get('crew')))
     _art(item, record.get('poster_path'), record.get('backdrop_path'))
+    from . import enrich        # enrich imports this module
+    tvdb_id = (record.get('external_ids') or {}).get('tvdb_id')
+    found = enrich.ratings('show', tvdb_id, {'remoteIds': [
+        {'id': str(tmdb_id), 'type': mapping.TMDB_TV}]})
+    if found:
+        item['Rating'] = found
     seasons = season_rows(record)
     item['childCount'] = len(seasons)
     if with_seasons:
@@ -469,6 +483,11 @@ def episode_to_item(show, season_no, episode, identifier):
     if still:
         item['thumb'] = still
     item.update(_people(episode.get('guest_stars'), episode.get('crew')))
+    from . import enrich        # enrich imports this module
+    if 'tmdb' in config.rating_sources:
+        found = enrich.tmdb_rating(episode)
+        if found:
+            item['Rating'] = [found]
     return item
 
 

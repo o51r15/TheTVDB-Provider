@@ -616,18 +616,24 @@ class ThemeTest(unittest.TestCase):
             return type('R', (), {'status_code': self.status})()
 
     def setUp(self):
-        # Off by default from 1.3.1; these tests are about it switched on.
         tvdb.config.theme_music = True
         self.addCleanup(lambda: tvdb.config.__dict__.pop('theme_music', None))
 
-    def test_off_by_default(self):
-        # tvthemes.plexapp.com blocks outside requests (Cloudflare 403,
-        # December 2026), so asking it only costs a request per show.
-        cfg = reload_config(TVDB_THEME_MUSIC=None)
-        self.assertFalse(cfg.config.theme_music)
-        cfg = reload_config(TVDB_THEME_MUSIC='true')
+    def test_on_by_default_again(self):
+        # Off in 1.3.1 to 1.4.5 because tvthemes.plexapp.com blocks plain
+        # requests; on again from 1.5.0, when the theme comes through the
+        # signed link in Plex's metadata (enrich.theme, needs PLEX_TOKEN).
+        # PLEX_THEME_MUSIC from 1.5.0, named for where the theme comes
+        # from; TVDB_THEME_MUSIC, its old name, still works.
+        cfg = reload_config(PLEX_THEME_MUSIC=None, TVDB_THEME_MUSIC=None)
         self.assertTrue(cfg.config.theme_music)
-        reload_config(TVDB_THEME_MUSIC=None)
+        cfg = reload_config(PLEX_THEME_MUSIC='false', TVDB_THEME_MUSIC=None)
+        self.assertFalse(cfg.config.theme_music)
+        cfg = reload_config(PLEX_THEME_MUSIC=None, TVDB_THEME_MUSIC='false')
+        self.assertFalse(cfg.config.theme_music)
+        cfg = reload_config(PLEX_THEME_MUSIC='true', TVDB_THEME_MUSIC='false')
+        self.assertTrue(cfg.config.theme_music)
+        reload_config(PLEX_THEME_MUSIC=None, TVDB_THEME_MUSIC=None)
 
     def lookup(self, status=200, error=False, sid=78874, times=2):
         sess = self.FakeSession(status, error)
@@ -3222,6 +3228,10 @@ class ShowSearchTest(unittest.TestCase):
         ep = {'id': 349232, 'seriesId': 81189, 'seasonNumber': 1, 'number': 1,
               'name': 'Pilot', 'remoteIds': [{'id': 'tt0959621', 'type': 2},
                                              {'id': '62085', 'type': 12}]}
+        p = mock.patch.object(tvdb, 'series_extended',
+                              lambda sid, short=False: None)
+        p.start()
+        self.addCleanup(p.stop)
         item = series.episode_to_item(ep, 'tv.plex.agents.custom.tvdb',
                                       'official')
         self.assertEqual(item['Guid'], [{'id': 'imdb://tt0959621'},
@@ -4141,7 +4151,7 @@ class MovieTest(unittest.TestCase):
         self.assertEqual([g['tag'] for g in m['Genre']],
                          ['Action', 'Science Fiction'])
         self.assertEqual([c['tag'] for c in m['Country']],
-                         ['Australia', 'United States of America'])
+                         ['Australia', 'United States'])
         self.assertEqual(m['Role'][0]['tag'], 'Keanu Reeves')
         self.assertEqual(m['Role'][0]['role'], 'Neo')
         self.assertEqual([d['tag'] for d in m['Director']], ['Lana Wachowski'])
@@ -4671,6 +4681,263 @@ class SeasonTitleTest(unittest.TestCase):
 
     def test_the_switch_defaults_on(self):
         self.assertTrue(config_mod.Config.season_titles)
+
+
+
+class ParityTest(unittest.TestCase):
+    """What Plex's own agents show and TheTVDB lacks (1.5.0, enrich.py),
+    and the TheTVDB fields that were left out: original titles, country,
+    the studio that made a show, season ids, episode main cast.
+
+    Plex's side was tested on PMS 1.43.6 (2026-12-27): it keeps a
+    provider's Rating array on shows, episodes and movies, tagline, theme,
+    originalTitle, Country, a season's Guid, episode Role and Producer,
+    and Review on movies only.
+    """
+    KLK = {
+        'id': 272074, 'name': 'キルラキル', 'originalLanguage': 'jpn',
+        'originalCountry': 'jpn',
+        'originalNetwork': {'name': 'MBS'},
+        'companies': [
+            {'name': 'MBS', 'companyType': {'companyTypeId': 1}, 'primaryCompanyType': 1},
+            {'name': 'TRIGGER', 'companyType': {'companyTypeId': 2}, 'primaryCompanyType': 3}],
+        'remoteIds': [{'id': '46195', 'type': 12}],
+        'seasons': [{'id': 507011, 'number': 1, 'type': {'type': 'official'}},
+                    {'id': 900001, 'number': 1, 'type': {'type': 'dvd'}}],
+        'characters': [
+            {'personName': 'Ami Koshimizu', 'name': 'Ryuko Matoi', 'peopleType': 'Actor', 'isFeatured': True, 'sort': 2},
+            {'personName': 'Ryoka Yuzuki', 'name': 'Satsuki', 'peopleType': 'Actor', 'isFeatured': True, 'sort': 1},
+            {'personName': 'Somebody Else', 'name': 'Extra', 'peopleType': 'Actor', 'isFeatured': False, 'sort': 0},
+            {'personName': 'Hiroyuki Imaishi', 'peopleType': 'Director', 'isFeatured': True}],
+    }
+    BB_COMPANIES = [
+        {'name': 'AMC', 'companyType': {'companyTypeId': 1}, 'primaryCompanyType': 1},
+        {'name': 'High Bridge Productions', 'companyType': {'companyTypeId': 3}, 'primaryCompanyType': 3},
+        {'name': 'Sony Pictures Television', 'companyType': {'companyTypeId': 3}, 'primaryCompanyType': 2}]
+    PLEX_SHOW = {'guid': 'plex://show/5d9c', 'Guid': [{'id': 'tvdb://272074'}],
+                 'theme': 'https://tvthemes.plexapp.com/5d9c.mp3?verify=1-abc',
+                 'tagline': 'Plex tagline',
+                 'Rating': [{'image': 'imdb://image.rating', 'type': 'audience', 'value': 7.8},
+                            {'image': 'rottentomatoes://image.rating.ripe', 'type': 'critic', 'value': 10.0},
+                            {'image': 'trakt://image.rating', 'type': 'audience', 'value': 7.0}]}
+
+    def setUp(self):
+        from tvdb_provider import enrich, series
+        self.enrich, self.series = enrich, series
+        self.tmdb = {}
+        self.plex = {}
+        patches = [
+            mock.patch.object(enrich, '_cache', cache_core.Cache(max_entries=100)),
+            mock.patch.object(enrich.config, 'plex_token', 'tok'),
+            mock.patch.object(enrich.config, 'tmdb_key', 'key'),
+            mock.patch.object(enrich.config, 'rating_sources', ['plex', 'tmdb']),
+            mock.patch.object(enrich.config, 'theme_music', True),
+            mock.patch.object(enrich.config, 'tmdb_taglines', True),
+            mock.patch.object(enrich.config, 'tmdb_reviews', True),
+            mock.patch.object(enrich.config, 'tmdb_reviews_max', 5),
+            mock.patch.object(enrich.plexmeta, 'record_by_guid', lambda kind, guid: self.plex.get((kind, guid))),
+            mock.patch.object(enrich.tmdbmeta, 'get', lambda path, params=None: self.tmdb.get(path)),
+            mock.patch.object(tvdb, 'series_extended', lambda sid, short=False: self.KLK if int(sid) == 272074 else None),
+            mock.patch.object(tvdb, 'country_names', lambda: {'jpn': 'Japan', 'usa': 'United States of America'}),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    # --- TheTVDB fields
+    def test_studio_is_who_made_it_and_network_stays_network(self):
+        s = self.series
+        self.assertEqual(s.show_studio(self.KLK), 'TRIGGER')
+        self.assertEqual(s.show_network(self.KLK), 'MBS')
+        self.assertEqual(s.show_studio({'companies': self.BB_COMPANIES}), 'Sony Pictures Television')
+        self.assertEqual(s.show_studio({'companies': self.BB_COMPANIES[:1]}), '')
+
+    def test_show_original_title_country_studio(self):
+        item = self.series.series_to_show(self.KLK, 'tv.plex.agents.custom.tvdb', self.KLK,
+                                          {'name': 'Kill la Kill'})
+        self.assertEqual(item['title'], 'Kill la Kill')
+        self.assertEqual(item['originalTitle'], 'キルラキル')
+        self.assertEqual(item['Country'], [{'tag': 'Japan'}])
+        self.assertEqual(item['studio'], 'TRIGGER')
+
+    def test_the_us_is_named_as_plex_names_it(self):
+        self.assertEqual(self.series.show_country({'originalCountry': 'usa'}), 'United States')
+        self.assertEqual(self.series.show_country({'originalCountry': 'jpn'}), 'Japan')
+        self.assertEqual(self.series.show_country({}), '')
+
+    def test_no_original_title_when_it_is_the_title(self):
+        item = self.series.series_to_show(dict(self.KLK, name='Kill la Kill'),
+                                          'tv.plex.agents.custom.tvdb')
+        self.assertNotIn('originalTitle', item)
+
+    def test_episode_original_title_from_the_base_list(self):
+        rows = [{'id': 1, 'name': '装繍編', 'overview': ''}]
+        with mock.patch.object(tvdb, 'series', lambda sid: {'originalLanguage': 'jpn'}), \
+                mock.patch.object(tvdb, 'series_episodes',
+                                  lambda sid, order, lang=None, page=None: [{'id': 1, 'name': 'If Only I Had Thorns'}]):
+            out = self.series.translate_episodes(272074, 'official', rows)
+        self.assertEqual(out[0]['name'], 'If Only I Had Thorns')
+        self.assertEqual(out[0]['originalName'], '装繍編')
+        item = self.series.episode_to_item(dict(out[0], seriesId=272074, seasonNumber=1, number=1),
+                                           'tv.plex.agents.custom.tvdb', 'official')
+        self.assertEqual(item['originalTitle'], '装繍編')
+
+    def test_episodes_list_the_main_cast_first(self):
+        ep = {'id': 5, 'seriesId': 272074, 'seasonNumber': 1, 'number': 1, 'name': 'One',
+              'characters': [{'personName': 'Guest Star', 'name': 'Guest', 'peopleType': 'Guest Star'},
+                             {'personName': 'Ami Koshimizu', 'name': 'Ryuko Matoi', 'peopleType': 'Actor'}]}
+        item = self.series.episode_to_item(ep, 'tv.plex.agents.custom.tvdb', 'official')
+        self.assertEqual([(r['tag'], r['order']) for r in item['Role']],
+                         [('Ryoka Yuzuki', 1), ('Ami Koshimizu', 2), ('Guest Star', 3)])
+        with mock.patch.object(self.series.config, 'episode_main_cast', False):
+            item = self.series.episode_to_item(ep, 'tv.plex.agents.custom.tvdb', 'official')
+        self.assertEqual([r['tag'] for r in item['Role']], ['Guest Star', 'Ami Koshimizu'])
+
+    def test_season_carries_its_tvdb_id_for_the_served_order(self):
+        s = self.series
+        self.assertEqual(s.make_season(self.KLK, 1, 'i', series_id=272074, key_order='official')['Guid'],
+                         [{'id': 'tvdb://507011'}])
+        self.assertEqual(s.make_season(self.KLK, 1, 'i', series_id=272074, key_order='dvd')['Guid'],
+                         [{'id': 'tvdb://900001'}])
+        self.assertNotIn('Guid', s.make_season(self.KLK, 2, 'i', series_id=272074, key_order='official'))
+
+    # --- ratings
+    def test_plex_ratings_first_and_only_ones_plex_draws(self):
+        self.plex[('show', 'tvdb://272074')] = self.PLEX_SHOW
+        self.tmdb['tv/46195'] = {'vote_average': 8.1, 'vote_count': 900}
+        self.assertEqual(self.enrich.ratings('show', 272074, self.KLK),
+                         [{'image': 'imdb://image.rating', 'type': 'audience', 'value': 7.8},
+                          {'image': 'rottentomatoes://image.rating.ripe', 'type': 'critic', 'value': 10.0}])
+
+    def test_tmdb_rating_when_plex_has_none_or_is_left_out(self):
+        self.tmdb['tv/46195'] = {'vote_average': 8.137, 'vote_count': 900}
+        want = [{'image': 'themoviedb://image.rating', 'type': 'audience', 'value': 8.1}]
+        self.assertEqual(self.enrich.ratings('show', 272074, self.KLK), want)
+        self.plex[('show', 'tvdb://272074')] = self.PLEX_SHOW
+        with mock.patch.object(self.enrich.config, 'rating_sources', ['tmdb']):
+            self.assertEqual(self.enrich.ratings('show', 272074, self.KLK), want)
+        with mock.patch.object(self.enrich.config, 'rating_sources', []):
+            self.assertEqual(self.enrich.ratings('show', 272074, self.KLK), [])
+
+    def test_no_tmdb_rating_without_votes(self):
+        self.tmdb['tv/46195'] = {'vote_average': 0, 'vote_count': 0}
+        self.assertEqual(self.enrich.ratings('show', 272074, self.KLK), [])
+
+    def test_show_item_carries_rating_tagline_and_theme(self):
+        self.plex[('show', 'tvdb://272074')] = self.PLEX_SHOW
+        self.tmdb['tv/46195'] = {'tagline': 'Clothes make the woman.'}
+        item = self.series.series_to_show(self.KLK, 'tv.plex.agents.custom.tvdb', self.KLK)
+        self.assertEqual(len(item['Rating']), 2)
+        self.assertEqual(item['tagline'], 'Clothes make the woman.')
+        self.assertEqual(item['theme'], self.PLEX_SHOW['theme'])
+
+    def test_tagline_is_tmdb_only_and_theme_needs_a_token(self):
+        # The tagline setting is TMDB_TAGLINES, so it takes nothing from
+        # Plex, and nothing without a TMDB key.
+        self.plex[('show', 'tvdb://272074')] = self.PLEX_SHOW
+        self.assertEqual(self.enrich.tagline('show', self.KLK), '')
+        self.tmdb['tv/46195'] = {'tagline': 'Clothes make the woman.'}
+        self.assertEqual(self.enrich.tagline('show', self.KLK), 'Clothes make the woman.')
+        with mock.patch.object(self.enrich.config, 'tmdb_key', ''):
+            self.assertEqual(self.enrich.tagline('show', self.KLK), '')
+        with mock.patch.object(self.enrich.config, 'tmdb_taglines', False):
+            self.assertEqual(self.enrich.tagline('show', self.KLK), '')
+        with mock.patch.object(self.enrich.config, 'plex_token', ''):
+            self.assertEqual(self.enrich.theme(272074), '')
+        with mock.patch.object(self.enrich.config, 'theme_music', False):
+            self.assertEqual(self.enrich.theme(272074), '')
+
+    def test_episode_rating_from_tmdb_in_aired_order_only(self):
+        self.tmdb['tv/46195/season/1'] = {'episodes': [{'episode_number': 1, 'vote_average': 8.05, 'vote_count': 20}]}
+        ep = {'id': 5, 'seriesId': 272074, 'seasonNumber': 1, 'number': 1, 'name': 'One'}
+        item = self.series.episode_to_item(ep, 'i', 'official')
+        self.assertEqual(item['Rating'], [{'image': 'themoviedb://image.rating', 'type': 'audience', 'value': 8.1}])
+        self.assertNotIn('Rating', self.series.episode_to_item(ep, 'i', 'dvd'))
+
+    def test_a_failing_lookup_never_fails_the_item(self):
+        def boom(kind, guid):
+            raise RuntimeError('down')
+        with mock.patch.object(self.enrich.plexmeta, 'record_by_guid', boom), \
+                self.assertLogs('tvdb_provider', level='WARNING'):
+            self.assertEqual(self.enrich.theme(272074), '')
+
+    # --- movies
+    def test_movie_reviews_plain_newest_first_capped_no_icon(self):
+        long_text = 'word ' * 400
+        self.tmdb['movie/11307/reviews'] = {'results': [
+            {'author': 'Old', 'content': 'An **old** [review](http://x).', 'created_at': '2020-01-01',
+             'url': 'https://www.themoviedb.org/review/1'},
+            {'author': 'New', 'content': long_text, 'created_at': '2024-01-01', 'url': 'http://insecure'}]}
+        record = {'remoteIds': [{'id': '11307', 'type': 10}]}
+        out = self.enrich.reviews(record)
+        self.assertEqual([r['source'] for r in out], ['New', 'Old'])
+        self.assertTrue(out[0]['text'].endswith('...') and len(out[0]['text']) <= 703)
+        self.assertNotIn('link', out[0])
+        self.assertEqual(out[1], {'tag': 'TMDB', 'source': 'Old', 'text': 'An old review.',
+                                  'link': 'https://www.themoviedb.org/review/1'})
+        self.assertFalse(any('image' in r for r in out))
+        with mock.patch.object(self.enrich.config, 'tmdb_reviews_max', 1):
+            self.assertEqual(len(self.enrich.reviews(record)), 1)
+
+    def test_movie_item_gets_rating_tagline_reviews(self):
+        from tvdb_provider import movies
+        self.plex[('movie', 'tmdb://11307')] = {'Guid': [{'id': 'tmdb://11307'}], 'Rating': [
+            {'image': 'imdb://image.rating', 'type': 'audience', 'value': 7.1}]}
+        self.tmdb['movie/11307'] = {'tagline': 'We are all terminal cases.'}
+        self.tmdb['movie/11307/reviews'] = {'results': [{'author': 'A', 'content': 'Good.', 'created_at': '1'}]}
+        item = movies.movie_to_item({'id': 5371, 'name': 'Garp', 'remoteIds': [{'id': '11307', 'type': 10}]}, 'm')
+        self.assertEqual(item['Rating'], [{'image': 'imdb://image.rating', 'type': 'audience', 'value': 7.1}])
+        self.assertEqual(item['tagline'], 'We are all terminal cases.')
+        self.assertEqual(item['Review'], [{'tag': 'TMDB', 'source': 'A', 'text': 'Good.'}])
+
+    def test_movie_country_falls_back_to_its_origin(self):
+        from tvdb_provider import movies
+        item = movies.movie_to_item({'id': 1, 'name': 'X', 'originalCountry': 'usa'}, 'm')
+        self.assertEqual(item['Country'], [{'tag': 'United States'}])
+
+    def test_settings_are_named_for_their_source(self):
+        names = ('PLEX_RATINGS', 'TMDB_RATINGS', 'TMDB_TAGLINES', 'TMDB_REVIEWS', 'TMDB_REVIEWS_MAX')
+        cfg = reload_config(**{n: None for n in names})
+        self.assertEqual(cfg.config.rating_sources, ['plex', 'tmdb'])
+        self.assertTrue(cfg.config.tmdb_taglines and cfg.config.tmdb_reviews)
+        self.assertEqual(cfg.config.tmdb_reviews_max, 5)
+        cfg = reload_config(PLEX_RATINGS='false')
+        self.assertEqual(cfg.config.rating_sources, ['tmdb'])
+        cfg = reload_config(PLEX_RATINGS=None, TMDB_RATINGS='false')
+        self.assertEqual(cfg.config.rating_sources, ['plex'])
+        cfg = reload_config(TMDB_RATINGS=None, TMDB_TAGLINES='false', TMDB_REVIEWS='false',
+                            TMDB_REVIEWS_MAX='2')
+        self.assertFalse(cfg.config.tmdb_taglines or cfg.config.tmdb_reviews)
+        self.assertEqual(cfg.config.tmdb_reviews_max, 2)
+        reload_config(**{n: None for n in names})
+
+
+class PlexRecordTest(unittest.TestCase):
+    """plexmeta.record_by_guid: Plex's record for an outside id, only
+    when the record lists that same id."""
+
+    def answer(self, guid_in_record):
+        from tvdb_provider import plexmeta
+
+        class R:
+            def __init__(self, status, data):
+                self.status_code, self._data = status, data
+
+            def json(self):
+                return self._data
+        post = lambda url, json=None, headers=None, timeout=None: R(200, {'MediaContainer': {'Metadata': [
+            {'guid': 'plex://show/5d9c083b6c3e37001ecd5a51'}]}})
+        record = {'MediaContainer': {'Metadata': [{'title': 'Kill la Kill', 'Guid': [{'id': guid_in_record}]}]}}
+        with mock.patch.object(plexmeta.config, 'plex_token', 'tok'), \
+                mock.patch.object(plexmeta._session, 'post', post), \
+                mock.patch.object(plexmeta, 'get', lambda path, args=None: (200, record)):
+            return plexmeta.record_by_guid('show', 'tvdb://272074')
+
+    def test_same_id_is_taken(self):
+        self.assertEqual(self.answer('tvdb://272074')['title'], 'Kill la Kill')
+
+    def test_a_near_miss_is_not(self):
+        self.assertIsNone(self.answer('tvdb://999'))
 
 
 if __name__ == '__main__':

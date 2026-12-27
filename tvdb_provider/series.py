@@ -28,7 +28,7 @@ from datetime import date
 from flask import Blueprint, jsonify, request
 
 from .config import config, truthy
-from . import fanart, locale, mapping, movies, plexmeta, tmdbmeta, tvdb
+from . import enrich, fanart, locale, mapping, movies, plexmeta, tmdbmeta, tvdb
 
 log = logging.getLogger(__name__)
 
@@ -301,9 +301,21 @@ def translate_episodes(series_id, order, rows):
                     entry[field] = value
         if all(len(texts.get(i, ())) == 2 for i in ids):
             break
-    return [dict(row, **texts[row.get('id')])
-            if isinstance(row, dict) and texts.get(row.get('id')) else row
-            for row in rows]
+    out = []
+    for row in rows:
+        found = texts.get(row.get('id')) if isinstance(row, dict) else None
+        if not found:
+            out.append(row)
+            continue
+        # The base list's name is in the show's original language: Plex's
+        # original title, as its own agent sends for an anime's episodes.
+        base_name = row.get('name')
+        row = dict(row, **found)
+        if isinstance(base_name, str) and base_name.strip() and \
+                base_name != row.get('name'):
+            row['originalName'] = base_name
+        out.append(row)
+    return out
 
 
 def episode_numbers(ep, order):
@@ -350,6 +362,57 @@ def content_rating(record):
     return None
 
 
+# TheTVDB company types: 1 Network, 2 Studio, 3 Production Company.
+NETWORK, STUDIO, PRODUCTION = 1, 2, 3
+
+
+def _companies(record):
+    rows = record.get('companies') if isinstance(record, dict) else None
+    return [c for c in rows if isinstance(c, dict) and c.get('name')] \
+        if isinstance(rows, list) else []
+
+
+def _company_type(company):
+    kind = company.get('companyType')
+    return kind.get('companyTypeId') if isinstance(kind, dict) else None
+
+
+def show_network(record):
+    """The show's original network, else the first network listed."""
+    network = record.get('originalNetwork') if isinstance(record, dict) \
+        else None
+    if isinstance(network, dict) and network.get('name'):
+        return mapping.text_of(network['name'])
+    for company in _companies(record):
+        if _company_type(company) == NETWORK:
+            return mapping.text_of(company['name'])
+    return ''
+
+
+def show_studio(record):
+    """Who made the show, as Plex's studio: TheTVDB's studio, else its
+    main production company. Plex's own agent shows the maker (TRIGGER
+    for Kill la Kill); before 1.5.0 this sent the network (MBS)."""
+    companies = _companies(record)
+    for wanted in ((STUDIO, None), (PRODUCTION, STUDIO),
+                   (PRODUCTION, None)):
+        for company in companies:
+            if _company_type(company) != wanted[0]:
+                continue
+            if wanted[1] and company.get('primaryCompanyType') != wanted[1]:
+                continue
+            return mapping.text_of(company['name'])
+    return ''
+
+
+def show_country(record):
+    """The show's country of origin as an English name, or ''."""
+    code = mapping.text_of((record or {}).get('originalCountry')).lower()
+    if not code:
+        return ''
+    return mapping.country_tag(tvdb.country_names().get(code, ''))
+
+
 def series_to_show(series, identifier, extended=None, translations=None,
                    order=None):
     series_id = series.get('id')
@@ -364,6 +427,10 @@ def series_to_show(series, identifier, extended=None, translations=None,
         'type': 'show',
         'title': title,
     }
+    # TheTVDB's base record is in the show's original language.
+    original = mapping.text_of(record.get('name')).strip()
+    if original and original != title:
+        item['originalTitle'] = original
     # The extended record carries remoteIds; the base one doesn't, so a
     # show served from it gets TheTVDB's own id only.
     guids = remote_guids(series_id, record)
@@ -393,25 +460,28 @@ def series_to_show(series, identifier, extended=None, translations=None,
     if rating:
         item['contentRating'] = rating
 
-    networks = record.get('companies')
-    if isinstance(networks, list):
-        for company in networks:
-            if isinstance(company, dict) and company.get('name'):
-                item['studio'] = company['name']
-                break
-    if not item.get('studio'):
-        network = record.get('originalNetwork')
-        if isinstance(network, dict) and network.get('name'):
-            item['studio'] = network['name']
+    network = show_network(record)
+    studio = show_studio(record) or network
+    if studio:
+        item['studio'] = studio
+    country = show_country(record)
+    if country:
+        item['Country'] = [{'tag': country}]
 
     genres = mapping.tags_from(record, 'genres')
     if genres:
         item['Genre'] = genres
     item.update(mapping.people_by_job(record))
 
-    theme = tvdb.theme_url(series_id)
+    theme = enrich.theme(series_id) or tvdb.theme_url(series_id)
     if theme:
         item['theme'] = theme
+    found = enrich.ratings('show', series_id, record)
+    if found:
+        item['Rating'] = found
+    tagline = enrich.tagline('show', record)
+    if tagline:
+        item['tagline'] = tagline
 
     images = mapping.images_for(record, title) + \
         fanart.show_images(series_id, title)
@@ -424,8 +494,8 @@ def series_to_show(series, identifier, extended=None, translations=None,
                 item['art'] = img['url']
 
     collections = []
-    if config.collections_from_networks and item.get('studio'):
-        collections.append({'tag': item['studio']})
+    if config.collections_from_networks and (network or studio):
+        collections.append({'tag': network or studio})
     if config.collections_from_genres:
         collections.extend(genres)
     if collections:
@@ -479,6 +549,9 @@ def make_season(series, season_no, identifier, episode_count=None,
     }
     if config.season_titles and (text or {}).get('overview'):
         item['summary'] = text['overview']
+    season_id = season_ids(series_id, key_order).get(int(season_no))
+    if season_id and config.guid_tvdb:
+        item['Guid'] = [{'id': 'tvdb://%s' % season_id}]
     if episode_count is not None:
         item['leafCount'] = episode_count
     # Only posters the caller already language-ranked. Taking
@@ -573,13 +646,47 @@ def episode_to_item(ep, identifier, order, series=None, translations=None,
     if guids:
         item['Guid'] = guids
 
-    item.update(mapping.people_by_job(ep))
+    original = ep.get('originalName')
+    if isinstance(original, str) and original.strip() and \
+            original != item['title']:
+        item['originalTitle'] = original
+
+    people = mapping.people_by_job(ep)
+    if config.episode_main_cast and config.include_cast and series_id:
+        regulars = main_cast(series_id)
+        names = {m['tag'] for m in regulars}
+        people['Role'] = regulars + [r for r in people.get('Role', [])
+                                     if r['tag'] not in names]
+        if not people['Role']:
+            del people['Role']
+        for n, role in enumerate(people.get('Role', []), 1):
+            role['order'] = n
+    item.update(people)
+
+    # TMDB numbers episodes in aired order only.
+    if (order or DEFAULT_ORDER) in (DEFAULT_ORDER, 'default') and series_id:
+        found = enrich.episode_rating(tvdb.series_extended(series_id),
+                                      season_no, number)
+        if found:
+            item['Rating'] = found
 
     art = episode_art(ep, item['title'])
     if art:
         item['thumb'] = art[0]['url']
         item['Image'] = art
     return item
+
+
+def main_cast(series_id):
+    """The show's main cast (TheTVDB's featured actors), as Plex Role
+    entries, for every episode. Copies: callers renumber them."""
+    extended = tvdb.series_extended(series_id)
+    chars = [c for c in (extended or {}).get('characters') or []
+             if isinstance(c, dict) and c.get('isFeatured') and
+             (c.get('peopleType') or 'Actor') == 'Actor']
+    chars.sort(key=lambda c: (c.get('sort') or 999))
+    return [dict(r) for r in
+            mapping.people_by_job({'characters': chars}).get('Role', [])]
 
 
 def episode_art(ep, title=''):
@@ -735,6 +842,21 @@ def season_artwork(series_id, order):
             for url in urls:
                 if url not in out[int(number)]:
                     out[int(number)].append(url)
+    return out
+
+
+def season_ids(series_id, order):
+    """season number -> TheTVDB season id, for the order being served."""
+    extended = tvdb.series_extended(series_id) if series_id else None
+    if not isinstance(extended, dict):
+        return {}
+    want = DEFAULT_ORDER if order in (None, 'default') else order
+    out = {}
+    for row in extended.get('seasons') or []:
+        if isinstance(row, dict) and isinstance(row.get('type'), dict) and \
+                row['type'].get('type') == want and \
+                row.get('number') is not None and row.get('id') is not None:
+            out.setdefault(int(row['number']), row['id'])
     return out
 
 

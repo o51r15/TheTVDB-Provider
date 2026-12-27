@@ -6,6 +6,10 @@ A Plex metadata provider for TheTVDB, for shows in every TheTVDB episode order a
 [![GHCR](https://img.shields.io/badge/ghcr.io-tvdb--provider-blue?logo=docker&logoColor=white)](https://github.com/o51r15/TheTVDB-Provider/pkgs/container/tvdb-provider)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
+## Development
+
+The `:dev` image is the next release being tested: ratings from IMDb, Rotten Tomatoes and TMDB, taglines, theme songs, movie reviews, original titles, studio and country, and each episode's main cast. Most of it needs `PLEX_TOKEN` or `TMDB_API_KEY`. What's in it, the settings, how each part was tested and what Plex does with it are on [Development](https://github.com/o51r15/TheTVDB-Provider/wiki/Development). `:latest` stays on the last release.
+
 ## Why
 
 Since 3 December 2026 Plex no longer uses TheTVDB, and shows on its built-in TheTVDB agent stopped getting new episodes. Aired order is also on TMDB, but DVD and absolute order only ever came from TheTVDB in Plex, so anime and DVD-order libraries lost out. TheTVDB's API is still there. With your own key, this provider serves it to Plex as a custom metadata provider (PMS 1.43.0 and later).
