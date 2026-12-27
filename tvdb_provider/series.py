@@ -440,8 +440,20 @@ def series_to_show(series, identifier, extended=None, translations=None,
     return item
 
 
+def season_title(season_no, text=None):
+    """A season's title: TheTVDB's name for it, else "Specials" for
+    season 0, else "Season N". Plain "Season N" with TVDB_SEASON_TITLES
+    off."""
+    if not config.season_titles:
+        return 'Season %s' % season_no
+    name = (text or {}).get('name')
+    if name:
+        return name
+    return 'Specials' if int(season_no) == 0 else 'Season %s' % season_no
+
+
 def make_season(series, season_no, identifier, episode_count=None,
-                series_id=None, posters=None, key_order=None):
+                series_id=None, posters=None, key_order=None, text=None):
     # The caller passes the id from the requested key so the response
     # echoes the ratingKey Plex asked for; rebuilding it from the record
     # would produce a different key on any alias or redirect, and Plex
@@ -457,7 +469,7 @@ def make_season(series, season_no, identifier, episode_count=None,
         'key': '/library/metadata/%s' % rating_key,
         'guid': '%s://season/%s' % (identifier, rating_key),
         'type': 'season',
-        'title': 'Season %s' % season_no,
+        'title': season_title(season_no, text),
         'index': int(season_no),
         'parentRatingKey': parent_rk,
         'parentKey': '/library/metadata/%s' % parent_rk,
@@ -465,6 +477,8 @@ def make_season(series, season_no, identifier, episode_count=None,
         'parentTitle': series_title,
         'parentType': 'show',
     }
+    if config.season_titles and (text or {}).get('overview'):
+        item['summary'] = text['overview']
     if episode_count is not None:
         item['leafCount'] = episode_count
     # Only posters the caller already language-ranked. Taking
@@ -722,6 +736,99 @@ def season_artwork(series_id, order):
                 if url not in out[int(number)]:
                     out[int(number)].append(url)
     return out
+
+
+def _language_list(value):
+    """TheTVDB's nameTranslations / overviewTranslations as a set of codes.
+
+    Seen as a list of codes and as a list holding one comma-joined string
+    ("eng,zho,fra"), so both are read.
+    """
+    if isinstance(value, str):
+        value = [value]
+    out = set()
+    for item in value if isinstance(value, list) else []:
+        if isinstance(item, str):
+            out.update(code.strip() for code in item.split(',')
+                       if code.strip())
+    return out
+
+
+def season_texts(series_id, order, numbers=None):
+    """season number -> {'name', 'overview'} in the request's language,
+    for the order being served. {} with TVDB_SEASON_TITLES off.
+
+    TheTVDB keeps a name per season and season type ("Murder House",
+    "Year Two"), but the season record's own overview is empty: summaries
+    live only in its translations. So each season's record is read for
+    which languages it has text in, and only those are fetched, in the
+    request's language order. A season with no text costs one call; the
+    rest one call per language, all cached.
+
+    The base record's name is used only when the show's original language
+    is one the request accepts: TheTVDB writes it in that language, so an
+    English library would otherwise get a Japanese season name.
+
+    Only seasons of the served type count: season 2 of the DVD order is
+    not season 2 of the aired one. `numbers` limits the work to the
+    seasons being returned.
+    """
+    if not config.season_titles:
+        return {}
+    extended = tvdb.series_extended(series_id)
+    if not isinstance(extended, dict):
+        return {}
+    want = DEFAULT_ORDER if order in (None, 'default') else order
+    rows = [s for s in (extended.get('seasons') or [])
+            if isinstance(s, dict) and s.get('id') is not None
+            and s.get('number') is not None
+            and isinstance(s.get('type'), dict)
+            and s['type'].get('type') == want]
+    if numbers is not None:
+        wanted = {int(n) for n in numbers}
+        rows = [s for s in rows if int(s['number']) in wanted]
+    if not rows:
+        return {}
+    languages = locale.request_languages()
+    original = mapping.text_of(extended.get('originalLanguage'))
+    base_ok = bool(original) and original in languages
+
+    def one(row):
+        try:
+            return texts_of(row)
+        except Exception:  # a season title is never worth a failed list
+            log.warning('series %s season %s: name and summary skipped',
+                        series_id, row.get('number'), exc_info=True)
+            return int(row['number']), {}
+
+    def texts_of(row):
+        ext = tvdb.season_extended(row['id']) or {}
+        have = _language_list(ext.get('nameTranslations')) | \
+            _language_list(ext.get('overviewTranslations'))
+        text = {}
+        for lang in languages:
+            if lang not in have:
+                continue
+            found = tvdb.season_translation(row['id'], lang)
+            if not isinstance(found, dict):
+                continue
+            for field in ('name', 'overview'):
+                value = found.get(field)
+                if not text.get(field) and isinstance(value, str) and \
+                        value.strip():
+                    text[field] = value.strip()
+            if text.get('name') and text.get('overview'):
+                break
+        if not text.get('name') and base_ok:
+            name = mapping.text_of(row.get('name') or ext.get('name'))
+            if name.strip():
+                text['name'] = name.strip()
+        return int(row['number']), text
+
+    # Eight at a time, like episode people: a show with 30 seasons is 30
+    # records from cold.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return {no: text for no, text in pool.map(one, rows) if text}
 
 
 def seasons_from(episodes, order):
@@ -1608,7 +1715,9 @@ def make_tv_provider(name, identifier, title, media='tv'):
         item = make_season(base, season_no, identifier, len(in_season),
                            series_id,
                            season_artwork(series_id, wanted).get(season_no),
-                           korder)
+                           korder,
+                           season_texts(series_id, wanted,
+                                        [season_no]).get(season_no))
         item['score'] = 100
         # Plex sends includeChildren=1 on the season match and binds its
         # files to the children in that response. A season returned
@@ -1836,12 +1945,13 @@ def make_tv_provider(name, identifier, title, media='tv'):
                     return not_found()
                 counts = seasons_from(episodes, wanted)
                 posters = season_artwork(ident, wanted)
+                texts = season_texts(ident, wanted, counts)
                 # Plex asks for the show with includeChildren=1 and expects
                 # the seasons inline; a bare show reads as having none, so
                 # nothing underneath can ever match.
                 item['Children'] = children_block(
                     [make_season(base, no, identifier, counts[no], ident,
-                                 posters.get(no), korder)
+                                 posters.get(no), korder, texts.get(no))
                      for no in sorted(counts)])
             return box([item])
 
@@ -1860,7 +1970,9 @@ def make_tv_provider(name, identifier, title, media='tv'):
             item = make_season(base, season_no, identifier, len(in_season),
                                ident,
                                season_artwork(ident, wanted).get(season_no),
-                               korder)
+                               korder,
+                               season_texts(ident, wanted,
+                                            [season_no]).get(season_no))
             if wants_children():
                 item['Children'] = children_block(
                     [episode_to_item(e, identifier, wanted, base,
@@ -1935,11 +2047,12 @@ def make_tv_provider(name, identifier, title, media='tv'):
                 return not_found()
             counts = seasons_from(episodes, wanted)
             posters = season_artwork(ident, wanted)
+            page = sorted(counts)[start:start + size]
+            texts = season_texts(ident, wanted, page)
             seasons = [make_season(base, no, identifier, counts[no], ident,
-                                   posters.get(no), korder)
-                       for no in sorted(counts)]
-            return box(seasons[start:start + size], offset=start,
-                       total=len(seasons))
+                                   posters.get(no), korder, texts.get(no))
+                       for no in page]
+            return box(seasons, offset=start, total=len(counts))
 
         if kind == 'season':
             base = tvdb.series(ident)

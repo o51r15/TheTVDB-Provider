@@ -469,6 +469,11 @@ def season_extended(season_id):
     return data if isinstance(data, dict) else None
 
 
+def season_translation(season_id, lang):
+    data = get_json('seasons/%s/translations/%s' % (season_id, lang))
+    return data if isinstance(data, dict) else None
+
+
 def season_types():
     """Valid season types, from upstream rather than hardcoded.
 

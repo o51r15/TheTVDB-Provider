@@ -1201,6 +1201,8 @@ class EpisodeOrderTest(unittest.TestCase):
             'login': lambda: True,
             'series': record,
             'series_extended': lambda sid, short=False: record(sid),
+            'season_extended': lambda sid: None,
+            'season_translation': lambda sid, lang: None,
             'series_translation': lambda sid, lang: None,
             'series_episodes': lambda sid, kind='default', lang=None,
                 page=None: list(shows.get(str(sid), (None, {}))[1]
@@ -2364,6 +2366,8 @@ class FanartTest(unittest.TestCase):
             'login': lambda: True,
             'series': record,
             'series_extended': lambda sid, short=False: record(sid),
+            'season_extended': lambda sid: None,
+            'season_translation': lambda sid, lang: None,
             'series_translation': lambda sid, lang: None,
             'series_episodes': lambda sid, kind='default', lang=None,
                 page=None: list(cls.EPISODES.get(kind, [])),
@@ -4482,6 +4486,191 @@ class PlexFallbackTest(unittest.TestCase):
                     if line.startswith('WARNING')]
         self.assertEqual(len(warnings), 1)
         self.assertEqual(self.post_params, [{}, {}])
+
+
+class SeasonTitleTest(unittest.TestCase):
+    """Season names and summaries from TheTVDB (TVDB_SEASON_TITLES).
+
+    American Horror Story's shape on 2026-12-27: each season row carries
+    its English name, the season record lists the languages it has text
+    in (one comma-joined string), and its own overview is empty, so the
+    summary is only in the translations.
+    """
+    SERIES = {
+        'id': 250487, 'name': 'American Horror Story',
+        'originalLanguage': 'eng', 'firstAired': '2011-10-05',
+        'seasons': [
+            {'id': 549348, 'number': 0, 'name': None,
+             'type': {'id': 1, 'type': 'official', 'name': 'Aired Order'}},
+            {'id': 471302, 'number': 1, 'name': 'Murder House',
+             'type': {'id': 1, 'type': 'official', 'name': 'Aired Order'}},
+            {'id': 497727, 'number': 2, 'name': 'Asylum',
+             'type': {'id': 1, 'type': 'official', 'name': 'Aired Order'}},
+            {'id': 900003, 'number': 3, 'name': None,
+             'type': {'id': 1, 'type': 'official', 'name': 'Aired Order'}},
+            {'id': 900101, 'number': 1, 'name': 'DVD One',
+             'type': {'id': 2, 'type': 'dvd', 'name': 'DVD Order'}},
+        ],
+    }
+    # A Japanese show: its base season name is in Japanese.
+    ANIME = {
+        'id': 600, 'name': 'Anime', 'originalLanguage': 'jpn',
+        'firstAired': '2020-01-01',
+        'seasons': [
+            {'id': 601, 'number': 1, 'name': '第一期',
+             'type': {'id': 1, 'type': 'official', 'name': 'Aired Order'}},
+        ],
+    }
+    EPISODES = {
+        'official': [
+            {'id': 1000 + n, 'seriesId': 250487, 'seasonNumber': n,
+             'number': 1, 'name': 'Ep %d' % n} for n in (0, 1, 2, 3)],
+        'dvd': [{'id': 1001, 'seriesId': 250487, 'seasonNumber': 1,
+                 'number': 1, 'name': 'Ep 1'}],
+    }
+    SEASONS = {
+        471302: ['eng,deu'], 497727: ['eng'], 549348: [], 900003: [],
+        900101: ['eng'], 601: ['jpn'],
+    }
+    TEXT = {
+        (471302, 'eng'): {'name': 'Murder House',
+                          'overview': 'A family moves into a house.'},
+        (471302, 'deu'): {'name': 'Murder House (DE)',
+                          'overview': 'Eine Familie zieht ein.'},
+        (497727, 'eng'): {'name': 'Asylum', 'overview': 'Briarcliff.'},
+        (900101, 'eng'): {'name': 'DVD One', 'overview': 'DVD text.'},
+        (601, 'jpn'): {'name': '第一期', 'overview': '日本語'},
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.saved = {}
+        cls.calls = []
+        shows = {'250487': (cls.SERIES, cls.EPISODES),
+                 '600': (cls.ANIME, {'official': [
+                     {'id': 6001, 'seriesId': 600, 'seasonNumber': 1,
+                      'number': 1, 'name': 'One'}]})}
+        record = lambda sid: shows.get(str(sid), (None, {}))[0]
+
+        def season_extended(sid):
+            cls.calls.append(('season', sid))
+            if sid in cls.SEASONS:
+                return {'id': sid, 'overview': None,
+                        'nameTranslations': cls.SEASONS[sid],
+                        'overviewTranslations': cls.SEASONS[sid]}
+            return None
+
+        def season_translation(sid, lang):
+            cls.calls.append(('translation', sid, lang))
+            return cls.TEXT.get((sid, lang))
+
+        stubs = {
+            'login': lambda: True,
+            'series': record,
+            'series_extended': lambda sid, short=False: record(sid),
+            'series_translation': lambda sid, lang: None,
+            'series_episodes': lambda sid, kind='default', lang=None,
+                page=None: list(shows.get(str(sid), (None, {}))[1]
+                                .get(kind, [])),
+            'episode_extended': lambda eid, ttl=None: None,
+            'episode_translation': lambda eid, lang: None,
+            'season_extended': season_extended,
+            'season_translation': season_translation,
+            'series_artworks': lambda *a, **k: None,
+            'theme_url': lambda sid: None,
+        }
+        for fn, stub in stubs.items():
+            cls.saved[fn] = getattr(tvdb, fn)
+            setattr(tvdb, fn, stub)
+        from tvdb_provider import app as app_mod
+        cls.client = app_mod.create_app().test_client()
+
+    @classmethod
+    def tearDownClass(cls):
+        for fn, original in cls.saved.items():
+            setattr(tvdb, fn, original)
+
+    def setUp(self):
+        self.calls.clear()
+
+    def seasons(self, path='/library/metadata/show-250487/children',
+                **headers):
+        response = self.client.get('/tvdb' + path, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        return {m['index']: m for m in
+                response.get_json()['MediaContainer']['Metadata']}
+
+    def test_named_seasons_get_their_name_and_summary(self):
+        got = self.seasons()
+        self.assertEqual(got[1]['title'], 'Murder House')
+        self.assertEqual(got[1]['summary'], 'A family moves into a house.')
+        self.assertEqual(got[2]['title'], 'Asylum')
+        self.assertEqual(got[2]['summary'], 'Briarcliff.')
+
+    def test_an_unnamed_season_stays_season_n_and_zero_is_specials(self):
+        got = self.seasons()
+        self.assertEqual(got[3]['title'], 'Season 3')
+        self.assertNotIn('summary', got[3])
+        self.assertEqual(got[0]['title'], 'Specials')
+
+    def test_the_librarys_language_comes_first(self):
+        got = self.seasons(**{'X-Plex-Language': 'de'})
+        self.assertEqual(got[1]['title'], 'Murder House (DE)')
+        self.assertEqual(got[1]['summary'], 'Eine Familie zieht ein.')
+        # No German text for Asylum: the English fallback.
+        self.assertEqual(got[2]['title'], 'Asylum')
+
+    def test_only_languages_a_season_has_are_fetched(self):
+        self.seasons(**{'X-Plex-Language': 'de'})
+        fetched = sorted(c[1:] for c in self.calls if c[0] == 'translation')
+        self.assertEqual(fetched, [(471302, 'deu'), (497727, 'eng')])
+
+    def test_the_served_order_names_its_own_seasons(self):
+        got = self.seasons('/library/metadata/show-250487/children'
+                           '?episodeOrder=tvdbDvd')
+        self.assertEqual(got[1]['title'], 'DVD One')
+        self.assertEqual(got[1]['summary'], 'DVD text.')
+
+    def test_a_season_and_the_show_with_children_carry_it_too(self):
+        response = self.client.get(
+            '/tvdb/library/metadata/season-250487-official-1')
+        self.assertEqual(response.get_json()['MediaContainer']['Metadata']
+                         [0]['title'], 'Murder House')
+        response = self.client.get(
+            '/tvdb/library/metadata/show-250487?includeChildren=1')
+        children = response.get_json()['MediaContainer']['Metadata'][0][
+            'Children']['Metadata']
+        self.assertEqual([c['title'] for c in children],
+                         ['Specials', 'Murder House', 'Asylum', 'Season 3'])
+
+    def test_a_base_name_in_another_language_is_not_used(self):
+        got = self.seasons('/library/metadata/show-600/children')
+        self.assertEqual(got[1]['title'], 'Season 1')
+        got = self.seasons('/library/metadata/show-600/children',
+                           **{'X-Plex-Language': 'ja'})
+        self.assertEqual(got[1]['title'], '第一期')
+
+    def test_switched_off_it_is_season_n_with_no_calls(self):
+        # The object series.py holds: other tests re-import config.
+        from tvdb_provider import series
+        with mock.patch.object(series.config, 'season_titles', False):
+            got = self.seasons()
+        self.assertEqual([got[n]['title'] for n in sorted(got)],
+                         ['Season 0', 'Season 1', 'Season 2', 'Season 3'])
+        self.assertFalse(any('summary' in m for m in got.values()))
+        self.assertEqual(self.calls, [])
+
+    def test_a_failing_season_lookup_never_fails_the_list(self):
+        def broken(sid):
+            raise RuntimeError('boom')
+        with mock.patch.object(tvdb, 'season_extended', broken), \
+                self.assertLogs('tvdb_provider', level='WARNING'):
+            got = self.seasons()
+        self.assertEqual(got[1]['title'], 'Season 1')
+        self.assertEqual(got[0]['title'], 'Specials')
+
+    def test_the_switch_defaults_on(self):
+        self.assertTrue(config_mod.Config.season_titles)
 
 
 if __name__ == '__main__':

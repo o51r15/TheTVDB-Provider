@@ -212,6 +212,12 @@ class Config(object):
     # episode, cached a day, eight at a time: a 1,180-episode season loads
     # in about 16 s from cold. Set false to save those calls.
     episode_people = _bool('TVDB_EPISODE_PEOPLE', True)
+    # Season names and summaries from TheTVDB ("Murder House", "Year Two")
+    # in the library's language, where TheTVDB has them; a season without
+    # a name stays "Season N", and season 0 becomes "Specials". Costs one
+    # call per season plus one per language it has text in, cached a day.
+    # Set false for plain "Season N" titles and no season summaries.
+    season_titles = _bool('TVDB_SEASON_TITLES', True)
     # Theme music from Plex's own theme library, which is keyed by the
     # TheTVDB id. Each show is checked at most once a week. Off by default
     # from 1.3.1: as of December 2026 tvthemes.plexapp.com answers every
