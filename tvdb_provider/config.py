@@ -32,6 +32,7 @@ def truthy(value):
 
 
 # metamirror's shared key for TMDB's data (TVDB_METAMIRROR, mmtmdb.py).
+METAMIRROR_URL = 'https://mmapi.sickbot.org'
 METAMIRROR_KEY = 'mm_Tx9LSs7y9AcpXbJhu7dqC6iP1KK7cG4B'
 
 
@@ -285,7 +286,7 @@ class Config(object):
     # goes straight to TMDB and these are ignored. The key is one shared
     # key that only gives TMDB's data; it is not a secret.
     metamirror = _bool('TVDB_METAMIRROR', False)
-    metamirror_url = _str('METAMIRROR_URL', '').strip()
+    metamirror_url = _str('METAMIRROR_URL', METAMIRROR_URL).strip()
     metamirror_key = _str('METAMIRROR_KEY', METAMIRROR_KEY).strip()
     metamirror_enrich = _bool('TVDB_METAMIRROR_ENRICH', True)
     # What TheTVDB doesn't have, from the sources that do (see enrich.py).

@@ -9,7 +9,8 @@ to TMDB and this module is not used.
 
 The key (METAMIRROR_KEY) is one shared key for every install. It only
 gives TMDB's data, cached or passed through: metamirror decides that. It
-is not a secret: anyone can read it here. METAMIRROR_URL is the server.
+is not a secret: anyone can read it here. METAMIRROR_URL is the server
+(https://mmapi.sickbot.org unless set).
 
 Items keep the keys they have with a TMDB key of their own (tmdbm-<id>,
 tmdbs-<id>[-s<n>[-e<n>]]), so an item matched one way still works the
