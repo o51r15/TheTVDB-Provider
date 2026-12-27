@@ -52,6 +52,7 @@ For TV:
 2. Add Agent, name it, and set that provider as Primary
 3. Pick the agent in a TV library's Advanced settings
 4. To change a show's order: Edit, Advanced, Episode ordering, then Refresh Metadata
+5. For season names like "Murder House", tick Use season titles in the library's Advanced settings. Without it Plex shows "Season 1" whatever the provider sends
 
 For movies, add `http://your-server:8081/tvdb/movies` as a second provider and make a movie agent with it as Primary. It is a separate provider because Plex only accepts a secondary whose types fit the primary's. See [Movies](https://github.com/o51r15/TheTVDB-Provider/wiki/Movies).
 
@@ -80,9 +81,11 @@ Everything is an environment variable. The ones most people set:
 
 The rest are on [Configuration](https://github.com/o51r15/TheTVDB-Provider/wiki/Configuration).
 
-## Upgrading to 1.4.0
+## Upgrading to 1.4.5
 
-Add `/tvdb/movies` as a provider if you want movies. Shows now match automatically only when the result is sure, so a few that matched before may come up unmatched; Fix Match them. Age ratings come from the library's certification country only, so a show with no rating for that country now has none. Episodes get guest stars, directors and writers by default, which is one more call to TheTVDB per episode the first time; `TVDB_EPISODE_PEOPLE=false` saves those. Earlier releases are on [Upgrading](https://github.com/o51r15/TheTVDB-Provider/wiki/Upgrading).
+Seasons get their names and summaries from TheTVDB where it has them, and season 0 is called Specials. Plex only shows the names with Use season titles ticked in the library's Advanced settings; the summaries show either way. `TVDB_SEASON_TITLES=false` goes back to plain "Season 1" and no season summaries. Run Refresh Metadata on a library to see the change.
+
+Coming from before 1.4.0: add `/tvdb/movies` as a provider if you want movies. Shows now match automatically only when the result is sure, so a few that matched before may come up unmatched; Fix Match them. Age ratings come from the library's certification country only, so a show with no rating for that country now has none. Episodes get guest stars, directors and writers by default, which is one more call to TheTVDB per episode the first time; `TVDB_EPISODE_PEOPLE=false` saves those. Earlier releases are on [Upgrading](https://github.com/o51r15/TheTVDB-Provider/wiki/Upgrading).
 
 ## Documentation
 
