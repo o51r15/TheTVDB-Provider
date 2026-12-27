@@ -28,7 +28,7 @@ import requests
 
 from .cache_core import Cache, MISSING, NEGATIVE
 from .config import config
-from . import cache_store, fanart, locale, mapping
+from . import cache_store, fanart, locale, mapping, mmtmdb
 
 log = logging.getLogger(__name__)
 
@@ -93,8 +93,24 @@ def own_guid_key(value, identifier):
 
 # -------------------------------------------------------------- client
 
+def direct():
+    """TMDB_API_KEY set: TMDB is asked directly."""
+    return bool(config.tmdb_key)
+
+
+def via_metamirror():
+    """No TMDB key, TVDB_METAMIRROR on: TMDB's data through metamirror
+    (mmtmdb.py)."""
+    return not config.tmdb_key and mmtmdb.enabled()
+
+
+def route():
+    return 'direct' if direct() else \
+        ('metamirror' if via_metamirror() else None)
+
+
 def searchable():
-    return bool(config.tmdb_key) and 'tmdb' in config.fallback_order
+    return route() is not None and 'tmdb' in config.fallback_order
 
 
 def _auth():
@@ -567,6 +583,8 @@ def answer(rating_key, tail, identifier, start=0, size=50):
     found = parse_key(rating_key)
     if not found:
         return 404, None, 0
+    if via_metamirror():
+        return mmtmdb.answer(found, tail, identifier, start, size)
     kind, tmdb_id, season, episode = found
     include = mapping.text_of(
         locale.plex_value('includeChildren')) in ('1', 'true')
@@ -668,6 +686,8 @@ def match(hints, identifier):
     """TMDB's results for these hints as items, best first (TMDB's order)."""
     if not searchable():
         return []
+    if via_metamirror():
+        return mmtmdb.match(hints, identifier)
     movie = mapping.text_of(hints.get('type')) == '1'
     return [row_to_item(r, movie, identifier) for r in search(hints, movie)]
 
@@ -680,6 +700,12 @@ def rematch(hints, identifier):
         found = parse_key(key) if key else None
         if not found or found[0] not in ('movie', 'show'):
             continue
+        if via_metamirror():
+            try:
+                item = mmtmdb.item(found, identifier)
+            except mmtmdb.Unavailable:
+                return None
+            return [item] if item else None
         record = load_movie(found[1]) if found[0] == 'movie' else \
             load_show(found[1])
         if not record:
@@ -704,6 +730,8 @@ def season_or_episode(hints, identifier):
             break
     if show_id is None:
         return None
+    if via_metamirror():
+        return mmtmdb.season_or_episode(show_id, hints, identifier)
     show = load_show(show_id)
     if not show:
         return []

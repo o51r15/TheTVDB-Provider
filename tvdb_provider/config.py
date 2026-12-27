@@ -31,6 +31,10 @@ def truthy(value):
     return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+# metamirror's shared key for TMDB's data (TVDB_METAMIRROR, mmtmdb.py).
+METAMIRROR_KEY = 'mm_Tx9LSs7y9AcpXbJhu7dqC6iP1KK7cG4B'
+
+
 def _bool(name, default=False):
     raw = os.environ.get(name)
     if raw is None:
@@ -275,6 +279,15 @@ class Config(object):
     # source without its key (TMDB_API_KEY, PLEX_TOKEN) is skipped.
     fallback_order = _fallback_order(os.environ.get('TVDB_FALLBACK'),
                                      plex_fallback)
+    # TMDB's data through a metamirror server, for installs without
+    # TMDB_API_KEY (see mmtmdb.py): the Fix Match fallback, items matched
+    # to TMDB, and TMDB's rating and tagline. TMDB_API_KEY, when set,
+    # goes straight to TMDB and these are ignored. The key is one shared
+    # key that only gives TMDB's data; it is not a secret.
+    metamirror = _bool('TVDB_METAMIRROR', False)
+    metamirror_url = _str('METAMIRROR_URL', '').strip()
+    metamirror_key = _str('METAMIRROR_KEY', METAMIRROR_KEY).strip()
+    metamirror_enrich = _bool('TVDB_METAMIRROR_ENRICH', True)
     # What TheTVDB doesn't have, from the sources that do (see enrich.py).
     # Each setting is named for its source, which needs its own key.
     # Ratings: PLEX_RATINGS, the IMDb, Rotten Tomatoes and TMDB ratings

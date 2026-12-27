@@ -30,7 +30,7 @@ import re
 
 from .cache_core import Cache, MISSING, NEGATIVE
 from .config import config
-from . import cache_store, locale, mapping, plexmeta, tmdbmeta
+from . import cache_store, locale, mapping, mmtmdb, plexmeta, tmdbmeta
 
 log = logging.getLogger(__name__)
 
@@ -81,9 +81,12 @@ def plex_record(kind, guid):
 
 
 def tmdb_details(kind, tmdb_id):
-    """TMDB's plain details ('tv' or 'movie'), in the library's language."""
-    if not config.tmdb_key or not tmdb_id:
+    """TMDB's plain details ('tv' or 'movie'), in the library's language.
+    Without a TMDB key, metamirror's rating and tagline (mmtmdb.py)."""
+    if not tmdb_id:
         return None
+    if not config.tmdb_key:
+        return mmtmdb.details(kind, tmdb_id)
     return tmdbmeta.get('%s/%s' % (kind, tmdb_id),
                         {'language': tmdbmeta._language()})
 
@@ -105,6 +108,11 @@ def _plex_ratings(record):
         if entry not in out:
             out.append(entry)
     return out
+
+
+def tmdb_available():
+    """TMDB's details can be had: a TMDB key, or metamirror's."""
+    return bool(config.tmdb_key) or mmtmdb.enrich_enabled()
 
 
 def tmdb_rating(data):
@@ -137,7 +145,8 @@ def ratings(kind, tvdb_id=None, record=None):
             if found:
                 return found
         elif source == 'tmdb':
-            entry = tmdb_rating(tmdb_details(tmdb_kind, tmdb_id))
+            entry = tmdb_rating(tmdb_details(tmdb_kind, tmdb_id)) \
+                if tmdb_available() else None
             if entry:
                 return [entry]
     return []
@@ -161,7 +170,7 @@ def episode_rating(record, season_no, number):
 
 def tagline(kind, record=None):
     """A show's or movie's tagline from TMDB, or ''."""
-    if not config.tmdb_taglines or not config.tmdb_key:
+    if not config.tmdb_taglines or not tmdb_available():
         return ''
     tmdb_kind, remote = ('tv', mapping.TMDB_TV) if kind == 'show' else \
         ('movie', mapping.TMDB_MOVIE)
