@@ -508,6 +508,21 @@ JOB_ARRAYS = {
 }
 
 
+def person_name(value):
+    """A person's name from TheTVDB, cut at a bracket that never closes.
+
+    Some people records carry a role pasted into the name and left
+    unfinished ("Marcin Dorociński (podkomisarz Sławomir Desperski", in
+    Mayday's cast). Plex Web doesn't wrap cast names, so a name like that
+    runs over its neighbours. A name with a closed bracket ("John Smith
+    (II)") is kept as it is."""
+    name = text_of(value).strip()
+    cut = name.rfind('(')
+    if cut > 0 and ')' not in name[cut:]:
+        name = name[:cut].rstrip(' ,-')
+    return name
+
+
 def people_by_job(record):
     """Plex Role, Director, Writer and Producer arrays from a record's
     characters (a show's or an episode's extended record).
@@ -528,7 +543,7 @@ def people_by_job(record):
     for char in chars:
         if not isinstance(char, dict):
             continue
-        name = text_of(char.get('personName')).strip()
+        name = person_name(char.get('personName'))
         if not name:
             continue
         people_type = char.get('peopleType') or 'Actor'

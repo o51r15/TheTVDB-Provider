@@ -457,6 +457,18 @@ class ImageTest(unittest.TestCase):
         self.assertEqual(roles[0]['role'], 'Deadpool / Superboy')
         self.assertEqual(roles[1]['order'], 2)
 
+    def test_a_name_with_an_unclosed_bracket_is_cut_there(self):
+        # Mayday (2026) on TheTVDB, 2026-12-27: a role pasted into the name.
+        chars = [{'peopleType': 'Actor', 'personName':
+                  'Marcin Doroci\u0144ski (podkomisarz S\u0142awomir '
+                  'Desperski'},
+                 {'peopleType': 'Actor', 'personName': 'John Smith (II)'},
+                 {'peopleType': 'Actor', 'personName': '(Uncredited'}]
+        roles = mapping.people_by_job({'characters': chars})['Role']
+        self.assertEqual([r['tag'] for r in roles],
+                         ['Marcin Doroci\u0144ski', 'John Smith (II)',
+                          '(Uncredited'])
+
     def test_tags_from_dedupes(self):
         record = {'genres': [{'name': 'Drama'}, {'name': 'Drama'},
                              {'name': 'Sci-Fi'}]}
