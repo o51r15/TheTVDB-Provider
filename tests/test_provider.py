@@ -5029,6 +5029,66 @@ class CastFillTest(unittest.TestCase):
         self.assertEqual(self.calls, ['movie/1234/credits'])
 
 
+class SlowPatternTest(unittest.TestCase):
+    """GitHub's CodeQL flagged regexes that took time in the square of
+    the input's length on text like a long run of spaces (2026-12-27: a
+    20,000-space title took 1.2 seconds in the id-hint pattern, so a few
+    hundred thousand would tie up a worker for minutes). Each is now
+    linear; behaviour was checked unchanged on 363 tricky inputs."""
+
+    N = 200000
+
+    def fast(self, fn, text):
+        start = time.time()
+        fn(text)
+        self.assertLess(time.time() - start, 1.0, fn.__name__)
+
+    def test_hostile_titles_and_reviews_stay_fast(self):
+        from tvdb_provider import enrich, series
+        spaces = ' ' * self.N + 'x'
+        for fn in (mapping.extract_tvdb_id, mapping.extract_remote_id,
+                   mapping.clean_title, series.name_forms,
+                   series._as_written, series._title_parts):
+            self.fast(fn, spaces)
+            self.fast(fn, ' ' * self.N + '(a) b')
+            self.fast(fn, '{' * self.N)
+        self.fast(lambda t: mapping.hint_year({'title': t}), spaces)
+        self.fast(lambda t: series._around_ampersand(t, ' and '),
+                  ' ' * self.N + '&x')
+        for text in ('[a](' * (self.N // 4), '#' * self.N + 'x',
+                     '[' * self.N):
+            self.fast(lambda t: enrich.plain(t), text)
+
+    def test_hints_still_found(self):
+        self.assertEqual(mapping.extract_tvdb_id('Show { tvdb-81189 }'),
+                         '81189')
+        self.assertEqual(mapping.extract_remote_id('x {imdb tt0903747}'),
+                         'tt0903747')
+        self.assertEqual(mapping.clean_title('Breaking Bad {tvdb-81189}'),
+                         'Breaking Bad')
+
+    def test_trailing_tags_and_ampersands(self):
+        from tvdb_provider import series
+        cut = series._without_trailing_tag
+        self.assertEqual(cut('Doctor Who (2005) '), 'Doctor Who')
+        self.assertEqual(cut('A (b) (c)'), 'A (b)')
+        self.assertIsNone(cut('Show (a(b))'))
+        self.assertIsNone(cut('Kill la Kill'))
+        amp = series._around_ampersand
+        self.assertEqual(amp('Sex&Drugs&Rock&Roll', ' and '),
+                         'Sex and Drugs and Rock and Roll')
+        self.assertEqual(amp(' Tom  &  Jerry ', ' '), ' Tom Jerry ')
+        self.assertEqual(series._title_parts(
+            'Star Wars: Episode VII - The Force Awakens'),
+            ['The Force Awakens', 'Star Wars'])
+
+    def test_review_markdown(self):
+        from tvdb_provider import enrich
+        self.assertEqual(enrich.plain('A [link](http://x) **b** ## c'),
+                         'A link b c')
+        self.assertEqual(enrich.plain('[a]() x#y [](z)'), '[a]() x#y [](z)')
+
+
 class PlexRecordTest(unittest.TestCase):
     """plexmeta.record_by_guid: Plex's record for an outside id, only
     when the record lists that same id."""

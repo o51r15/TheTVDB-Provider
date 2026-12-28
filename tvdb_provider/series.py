@@ -1010,7 +1010,32 @@ def _comparable(text):
     return re.sub(r'[\W_]+', '', text.translate(UMLAUT_FOLD))
 
 
-TRAILING_TAG_RE = re.compile(r'\s*\([^()]*\)\s*$')
+TITLE_BREAK_RE = re.compile(r':\s|\s[-\u2013\u2014]\s')
+
+
+def _without_trailing_tag(text):
+    """text without one tag in brackets at its end ("Doctor Who (2005)"
+    -> "Doctor Who"), or None when it doesn't end in one. Plain string
+    work: the regex this replaces took time in the square of the length
+    on a long run of spaces."""
+    end = text.rstrip()
+    if not end.endswith(')'):
+        return None
+    start = end.rfind('(', 0, len(end) - 1)
+    if start < 0 or ')' in end[start + 1:-1]:
+        return None
+    return end[:start].rstrip()
+
+
+def _around_ampersand(text, joiner):
+    """text with each "&" and the spaces around it replaced by joiner."""
+    parts = text.split('&')
+    if len(parts) == 1:
+        return text
+    last = len(parts) - 1
+    return joiner.join(p.rstrip() if i == 0 else
+                       p.lstrip() if i == last else p.strip()
+                       for i, p in enumerate(parts))
 LEADING_ARTICLE_RE = re.compile(r'^\s*(?:the|a|an)\s+', re.I)
 
 
@@ -1019,7 +1044,7 @@ def _spellings(text):
     read as "and": Plex folders write "Fall Guy" and "Captain Caveman &
     Son" for TheTVDB's "The Fall Guy" and "Captain Caveman and Son"."""
     text = mapping.text_of(text)
-    anded = re.sub(r'\s*&\s*', ' and ', text)
+    anded = _around_ampersand(text, ' and ')
     return {text, anded, LEADING_ARTICLE_RE.sub('', text),
             LEADING_ARTICLE_RE.sub('', anded)}
 
@@ -1033,10 +1058,10 @@ def name_forms(text):
     forms = set()
     for spelling in _spellings(text):
         forms.add(_comparable(spelling))
-        bare = spelling
-        while TRAILING_TAG_RE.search(bare):
-            bare = TRAILING_TAG_RE.sub('', bare)
+        bare = _without_trailing_tag(spelling)
+        while bare is not None:
             forms.add(_comparable(bare))
+            bare = _without_trailing_tag(bare)
     forms.discard('')
     return forms
 
@@ -1058,9 +1083,10 @@ def _as_written(text):
     """name_forms without the article and "&" spellings."""
     text = mapping.text_of(text)
     forms = {_comparable(text)}
-    while TRAILING_TAG_RE.search(text):
-        text = TRAILING_TAG_RE.sub('', text)
+    text = _without_trailing_tag(text)
+    while text is not None:
         forms.add(_comparable(text))
+        text = _without_trailing_tag(text)
     forms.discard('')
     return forms
 
@@ -1159,8 +1185,7 @@ def _title_parts(query):
     (an "Episode ..." or "Part ..." piece on its own is skipped). TheTVDB
     has that film as "Star Wars: The Force Awakens" and finds nothing for
     the full Plex title."""
-    pieces = [p.strip() for p in re.split(r'\s*:\s+|\s+[-\u2013\u2014]\s+',
-                                          query) if p.strip()]
+    pieces = [p.strip() for p in TITLE_BREAK_RE.split(query) if p.strip()]
     if len(pieces) < 2:
         return []
     return [p for p in reversed(pieces)
@@ -1234,8 +1259,8 @@ def title_search(query, year=None, kind='series'):
         if '&' in query:
             # TheTVDB finds nothing for "Sex&Drugs&Rock&Roll" or with
             # "and"; with spaces it finds the show.
-            variants += [re.sub(r'\s*&\s*', ' and ', query).strip(),
-                         re.sub(r'\s*&\s*', ' ', query).strip()]
+            variants += [_around_ampersand(query, ' and ').strip(),
+                         _around_ampersand(query, ' ').strip()]
         words = query.split()
         variants += [' '.join(words[:-cut]) for cut in (1, 2, 3)
                      if len(words) - cut >= 2]

@@ -192,8 +192,40 @@ def theme(tvdb_id):
     return link if link.startswith('https://') else ''
 
 
-_MARKUP_RE = re.compile(r'(\*\*|__|\*|_|`|#+\s)')
-_LINK_RE = re.compile(r'\[([^\]]+)\]\([^)]+\)')
+_MARKUP_RE = re.compile(r'\*\*|__|\*|_|`')
+# A run of #s and the space after it, as one greedy match that can't fail
+# part way: '#+\s' took time in the square of a long run of #s.
+_HEADING_RE = re.compile(r'#+(\s?)')
+
+
+def _unlink(text):
+    """Markdown links [words](address) as their words. A scan rather
+    than a regex, which took time in the square of the length on text like
+    "[a](" over and over."""
+    out, at = [], 0
+    while True:
+        start = text.find('[', at)
+        if start < 0:
+            break
+        close = text.find(']', start + 1)
+        if close < 0:
+            break
+        if close == start + 1 or text[close + 1:close + 2] != '(':
+            out.append(text[at:start + 1])
+            at = start + 1
+            continue
+        end = text.find(')', close + 2)
+        if end < 0:
+            break
+        if end == close + 2:
+            out.append(text[at:start + 1])
+            at = start + 1
+            continue
+        out.append(text[at:start])
+        out.append(text[start + 1:close])
+        at = end + 1
+    out.append(text[at:])
+    return ''.join(out)
 
 
 def plain(text, limit=REVIEW_CHARS):
@@ -201,7 +233,8 @@ def plain(text, limit=REVIEW_CHARS):
 
     Plex's apps show markdown literally (asterisks and all), so links keep
     their words and emphasis marks go."""
-    text = _LINK_RE.sub(r'\1', mapping.text_of(text))
+    text = _unlink(mapping.text_of(text))
+    text = _HEADING_RE.sub(lambda m: '' if m.group(1) else m.group(0), text)
     text = _MARKUP_RE.sub('', text)
     text = re.sub(r'\s+', ' ', text).strip()
     if len(text) <= limit:

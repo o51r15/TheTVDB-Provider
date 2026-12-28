@@ -26,9 +26,11 @@ YEAR_KEYS = ('year', 'releaseYear', 'originallyAvailableAt')
 
 # {tvdb-121361} in a folder or file name, and the bare tvdb-121361 form
 # Plex itself writes into the Fix Match field.
-ID_HINT_RE = re.compile(r'\{?\s*tvdb[-_: ]+(\d+)\s*\}?', re.I)
-IMDB_HINT_RE = re.compile(r'\{?\s*imdb[-_: ]+(tt\d+)\s*\}?', re.I)
-TMDB_HINT_RE = re.compile(r'\{?\s*tmdb[-_: ]+(\d+)\s*\}?', re.I)
+# Each starts at the "{" or the word itself, never at a space, so a long
+# run of spaces can't make a search take time in the square of its length.
+ID_HINT_RE = re.compile(r'(?:\{\s*)?tvdb[-_: ]+(\d+)(?:\s*\})?', re.I)
+IMDB_HINT_RE = re.compile(r'(?:\{\s*)?imdb[-_: ]+(tt\d+)(?:\s*\})?', re.I)
+TMDB_HINT_RE = re.compile(r'(?:\{\s*)?tmdb[-_: ]+(\d+)(?:\s*\})?', re.I)
 YEAR_RE = re.compile(r'(?<!\d)(19\d{2}|20\d{2})(?!\d)')
 RATING_KEY_SAFE_RE = re.compile(r'[^a-zA-Z0-9_-]')
 
