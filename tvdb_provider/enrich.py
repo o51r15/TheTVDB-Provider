@@ -19,6 +19,10 @@ agents show all four, and users switching to this provider miss them
               1.43.6). Sent without an icon: Plex's are Rotten Tomatoes'
               fresh and rotten, which a TMDB review isn't. TMDB_REVIEWS.
 
+    cast      TMDB's photo and character name for actors TheTVDB has none
+              for, on shows and movies, matched by name against TMDB's
+              cast for the same title. TMDB_CAST_FILL.
+
 Tested against PMS 1.43.6 (2026-12-27): Plex keeps a provider's Rating
 array on shows, episodes and movies and draws the imdb, themoviedb and
 rottentomatoes images; it keeps tagline, theme and movie reviews.
@@ -28,6 +32,7 @@ item goes without: it never fails a response.
 """
 import logging
 import re
+import unicodedata
 
 from .cache_core import Cache, MISSING, NEGATIVE
 from .config import config
@@ -237,3 +242,69 @@ def reviews(record):
             entry['link'] = link
         out.append(entry)
     return out
+
+
+def _name_key(name):
+    """A name to compare across TheTVDB and TMDB: no accents, case,
+    punctuation or spaces ("Marcin Dorociński" == "marcin dorocinski")."""
+    text = unicodedata.normalize('NFKD', mapping.text_of(name))
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r'[\W_]+', '', text.casefold())
+
+
+def _tmdb_cast(kind, tmdb_id):
+    """{name key: (photo url or None, character or '')} from TMDB's cast
+    for a movie ('movie') or a show ('tv', every season's roles). A name
+    TMDB lists twice for different people is left out."""
+    path = 'movie/%s/credits' % tmdb_id if kind == 'movie' else \
+        'tv/%s/aggregate_credits' % tmdb_id
+    data = tmdbmeta.get(path, {'language': tmdbmeta._language()})
+    if not isinstance(data, dict):
+        return None
+    out, twice = {}, set()
+    for person in data.get('cast') or []:
+        if not isinstance(person, dict):
+            continue
+        key = _name_key(person.get('name'))
+        if not key:
+            continue
+        role = mapping.text_of(person.get('character')).strip() or \
+            ' / '.join(mapping.text_of(r.get('character')).strip()
+                       for r in person.get('roles') or []
+                       if isinstance(r, dict) and r.get('character'))
+        thumb = tmdbmeta._image(person.get('profile_path'), 'w300') \
+            if person.get('profile_path') else None
+        if key in out and out[key][2] != person.get('id'):
+            twice.add(key)
+        out.setdefault(key, (thumb, role, person.get('id')))
+    return {k: v[:2] for k, v in out.items() if k not in twice}
+
+
+def fill_cast(kind, record, roles):
+    """TheTVDB's cast (a Plex Role array) with the photos and character
+    names it lacks filled in from TMDB's cast for the same show or movie
+    (TMDB_CAST_FILL). Nothing TheTVDB has is replaced, the order stays,
+    and an actor TMDB doesn't list by the same name is left as is."""
+    if not roles or not config.tmdb_cast_fill or not tmdb_available():
+        return roles
+    if all(r.get('thumb') and r.get('role') for r in roles):
+        return roles
+    tmdb_kind, remote = ('tv', mapping.TMDB_TV) if kind == 'show' else \
+        ('movie', mapping.TMDB_MOVIE)
+    tmdb_id = remote_id(record, remote)
+    if not tmdb_id:
+        return roles
+    cast = _cached(('cast', tmdb_kind, tmdb_id, tmdbmeta._language()),
+                   lambda: _tmdb_cast(tmdb_kind, tmdb_id))
+    if not cast:
+        return roles
+    for entry in roles:
+        found = cast.get(_name_key(entry.get('tag')))
+        if not found:
+            continue
+        thumb, role = found
+        if thumb and not entry.get('thumb'):
+            entry['thumb'] = thumb
+        if role and not entry.get('role'):
+            entry['role'] = role
+    return roles

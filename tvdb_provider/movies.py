@@ -170,6 +170,8 @@ def movie_to_item(record, identifier, translations=None, movie_id=None):
     if found:
         item['Review'] = found
     item.update(mapping.people_by_job(record))
+    if item.get('Role'):
+        enrich.fill_cast('movie', record, item['Role'])
 
     art = images(record, title)
     if art:

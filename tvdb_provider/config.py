@@ -306,6 +306,9 @@ class Config(object):
     # characters with a link to the full review.
     tmdb_reviews = _bool('TMDB_REVIEWS', True)
     tmdb_reviews_max = _int('TMDB_REVIEWS_MAX', 5)
+    # Photos and character names TheTVDB lacks for a show's or movie's
+    # cast, from TMDB's cast for the same title, matched by name.
+    tmdb_cast_fill = _bool('TMDB_CAST_FILL', True)
 
     # --- service ---
     log_level = _str('TVDB_LOG_LEVEL', 'INFO')

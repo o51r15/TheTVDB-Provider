@@ -472,6 +472,8 @@ def series_to_show(series, identifier, extended=None, translations=None,
     if genres:
         item['Genre'] = genres
     item.update(mapping.people_by_job(record))
+    if item.get('Role'):
+        enrich.fill_cast('show', record, item['Role'])
 
     theme = enrich.theme(series_id) or tvdb.theme_url(series_id)
     if theme:

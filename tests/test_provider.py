@@ -4926,6 +4926,109 @@ class ParityTest(unittest.TestCase):
         reload_config(**{n: None for n in names})
 
 
+class CastFillTest(unittest.TestCase):
+    """TMDB_CAST_FILL: TMDB's photos and character names for the actors
+    TheTVDB has none for (Mayday, 2026-12-27: five of seven)."""
+
+    MAYDAY = {
+        'id': 358754, 'name': 'Mayday',
+        'remoteIds': [{'id': '1234', 'type': 10}],
+        'characters': [
+            {'personName': 'Ryan Reynolds', 'name': 'Troy Kelly',
+             'peopleType': 'Actor', 'image': '/rr.jpg'},
+            {'personName': 'Maria Bakalova', 'peopleType': 'Actor'},
+            {'personName': 'Marcin Doroci\u0144ski (podkomisarz',
+             'peopleType': 'Actor'},
+            {'personName': 'Nobody At TMDB', 'peopleType': 'Actor'},
+            {'personName': 'Alex Smith', 'peopleType': 'Actor'}]}
+    CREDITS = {'cast': [
+        {'id': 1, 'name': 'Ryan Reynolds', 'character': 'Someone Else',
+         'profile_path': '/tmdb-rr.jpg'},
+        {'id': 2, 'name': 'Maria Bakalova', 'character': 'Anna',
+         'profile_path': '/mb.jpg'},
+        {'id': 3, 'name': 'Marcin Dorocinski', 'character': 'Pavel',
+         'profile_path': None},
+        {'id': 4, 'name': 'Alex Smith', 'character': 'A',
+         'profile_path': '/a1.jpg'},
+        {'id': 5, 'name': 'Alex Smith', 'character': 'B',
+         'profile_path': '/a2.jpg'}]}
+
+    def setUp(self):
+        from tvdb_provider import enrich
+        self.enrich, self.calls = enrich, []
+        test = self
+
+        def get(path, params=None):
+            test.calls.append(path)
+            return {'movie/1234/credits': test.CREDITS,
+                    'tv/46195/aggregate_credits': {'cast': [
+                        {'id': 9, 'name': 'Ryoka Yuzuki',
+                         'profile_path': '/ry.jpg', 'roles': [
+                             {'character': 'Satsuki Kiryuin'}]}]}}.get(path)
+        patches = [
+            mock.patch.object(enrich, '_cache',
+                              cache_core.Cache(max_entries=100)),
+            mock.patch.multiple(enrich.config, tmdb_key='key',
+                                tmdb_cast_fill=True, include_cast=True,
+                                max_cast=20),
+            mock.patch.object(enrich.tmdbmeta, 'get', get),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def roles(self, kind='movie', record=None):
+        record = record or self.MAYDAY
+        roles = mapping.people_by_job(record)['Role']
+        return self.enrich.fill_cast(kind, record, roles)
+
+    def test_missing_photos_and_characters_come_from_tmdb(self):
+        got = {r['tag']: r for r in self.roles()}
+        self.assertEqual(got['Maria Bakalova']['role'], 'Anna')
+        self.assertEqual(got['Maria Bakalova']['thumb'],
+                         'https://image.tmdb.org/t/p/w300/mb.jpg')
+        # Matched without the accent; TMDB has no photo, so none is made up.
+        self.assertEqual(got['Marcin Doroci\u0144ski']['role'], 'Pavel')
+        self.assertNotIn('thumb', got['Marcin Doroci\u0144ski'])
+        self.assertEqual([r['tag'] for r in self.roles()],
+                         ['Ryan Reynolds', 'Maria Bakalova',
+                          'Marcin Doroci\u0144ski', 'Nobody At TMDB',
+                          'Alex Smith'])
+
+    def test_thetvdb_is_never_replaced(self):
+        rr = self.roles()[0]
+        self.assertEqual(rr['role'], 'Troy Kelly')
+        self.assertTrue(rr['thumb'].startswith('https://artworks.thetvdb'),
+                        rr['thumb'])
+
+    def test_no_match_or_two_people_by_one_name_is_left_alone(self):
+        got = {r['tag']: r for r in self.roles()}
+        self.assertEqual(set(got['Nobody At TMDB']), {'tag', 'order'})
+        self.assertEqual(set(got['Alex Smith']), {'tag', 'order'})
+
+    def test_shows_use_every_seasons_roles(self):
+        record = {'remoteIds': [{'id': '46195', 'type': 12}],
+                  'characters': [{'personName': 'Ryoka Yuzuki',
+                                  'peopleType': 'Actor'}]}
+        got = self.roles('show', record)[0]
+        self.assertEqual(got['role'], 'Satsuki Kiryuin')
+        self.assertEqual(self.calls, ['tv/46195/aggregate_credits'])
+
+    def test_switched_off_without_a_tmdb_id_or_when_nothing_is_missing(self):
+        with mock.patch.object(self.enrich.config, 'tmdb_cast_fill', False):
+            self.assertEqual(len(self.roles()[1]), 2)
+        self.roles('movie', dict(self.MAYDAY, remoteIds=[]))
+        full = {'remoteIds': self.MAYDAY['remoteIds'], 'characters': [
+            self.MAYDAY['characters'][0]]}
+        self.roles('movie', full)
+        self.assertEqual(self.calls, [])
+
+    def test_once_per_title(self):
+        self.roles()
+        self.roles()
+        self.assertEqual(self.calls, ['movie/1234/credits'])
+
+
 class PlexRecordTest(unittest.TestCase):
     """plexmeta.record_by_guid: Plex's record for an outside id, only
     when the record lists that same id."""
