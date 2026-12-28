@@ -20,9 +20,14 @@ don't exist there.
 The key is TMDB's v3 "API Key" (sent as api_key) or its v4 "API Read
 Access Token" (sent as a Bearer header). A v3 key has to go in the URL, so
 no error text that could hold a URL is ever logged.
+
+Without a TMDB key, and with TVDB_METAMIRROR on, the same calls go to
+metamirror's copy of TMDB's API instead (mmtmdb.py): same paths, same
+JSON, so nothing below changes but the address and the key.
 """
 import logging
 import re
+import threading
 
 import requests
 
@@ -42,6 +47,7 @@ _session = requests.Session()
 _cache = Cache(max_entries=config.cache_max_entries,
                store=cache_store.shared(config), namespace='tmdb')
 _warned = set()
+_local = threading.local()     # did this request's TMDB call fail?
 
 
 # ---------------------------------------------------------------- keys
@@ -114,11 +120,13 @@ def searchable():
 
 
 def _auth():
-    """(params, headers) for the configured key."""
-    key = config.tmdb_key
+    """(base, params, headers) for the route."""
+    if not config.tmdb_key:
+        return mmtmdb.base(), {}, mmtmdb.headers()
+    base, key = config.tmdb_base, config.tmdb_key
     if key.startswith('eyJ'):           # v4 read access token (a JWT)
-        return {}, {'Authorization': 'Bearer %s' % key}
-    return {'api_key': key}, {}
+        return base, {}, {'Authorization': 'Bearer %s' % key}
+    return base, {'api_key': key}, {}
 
 
 def _note_status(status):
@@ -129,8 +137,11 @@ def _note_status(status):
 
 
 def get(path, params=None):
-    """GET a TMDB path -> JSON dict, or None. Cached, misses too."""
-    if not config.tmdb_key:
+    """GET a TMDB path -> JSON dict, or None. Cached, misses too.
+
+    Straight from TMDB with a TMDB key, else through metamirror."""
+    _local.failed = False
+    if route() is None:
         return None
     params = {k: v for k, v in (params or {}).items() if v not in (None, '')}
     key = (path, tuple(sorted(params.items())))
@@ -139,31 +150,60 @@ def get(path, params=None):
         return None
     if cached is not MISSING:
         return cached
-    auth, headers = _auth()
+    mirror = not direct()
+    if mirror and mmtmdb.paused():
+        _local.failed = True
+        return None
+    base, auth, headers = _auth()
     headers['Accept'] = 'application/json'
-    url = '%s/%s' % (config.tmdb_base.rstrip('/'), path.lstrip('/'))
+    if mirror:
+        for name in ('X-Plex-Language', 'X-Plex-Country'):
+            value = locale.plex_value(name)
+            if value:
+                headers[name] = value
+    url = '%s/%s' % (base.rstrip('/'), path.lstrip('/'))
     try:
         resp = _session.get(url, params=dict(params, **auth),
                             headers=headers, timeout=config.timeout)
     except requests.RequestException as err:
         # Not the error's text: with a v3 key it holds the URL, key and all.
         log.warning('TMDB %s failed: %s', path, type(err).__name__)
+        if mirror:
+            mmtmdb.unreachable(err)
+        _local.failed = True
         return None
-    if resp.status_code == 404:
+    if mirror:
+        state = mmtmdb.answered(resp)
+        if state == 'missing':
+            _cache.put(key, NEGATIVE)
+            return None
+        if state == 'failed':
+            log.info('metamirror %s answered %s', mmtmdb.label(path),
+                     resp.status_code)
+            _local.failed = True
+            return None
+    elif resp.status_code == 404:
         _cache.put(key, NEGATIVE)
         return None
-    if resp.status_code != 200:
+    elif resp.status_code != 200:
         _note_status(resp.status_code)
         log.info('TMDB %s answered %s', path, resp.status_code)
+        _local.failed = True
         return None
     try:
         data = resp.json()
     except ValueError:
+        _local.failed = True
         return None
     if isinstance(data, dict):
         _cache.put(key, data)
         return data
     return None
+
+
+def failed():
+    """The last TMDB call on this thread failed (not "not found")."""
+    return getattr(_local, 'failed', False)
 
 
 def _language():
@@ -583,8 +623,13 @@ def answer(rating_key, tail, identifier, start=0, size=50):
     found = parse_key(rating_key)
     if not found:
         return 404, None, 0
-    if via_metamirror():
-        return mmtmdb.answer(found, tail, identifier, start, size)
+    status, items, total = _answer(found, tail, identifier, start, size)
+    if status == 404 and failed():
+        return 503, None, 0
+    return status, items, total
+
+
+def _answer(found, tail, identifier, start, size):
     kind, tmdb_id, season, episode = found
     include = mapping.text_of(
         locale.plex_value('includeChildren')) in ('1', 'true')
@@ -686,8 +731,6 @@ def match(hints, identifier):
     """TMDB's results for these hints as items, best first (TMDB's order)."""
     if not searchable():
         return []
-    if via_metamirror():
-        return mmtmdb.match(hints, identifier)
     movie = mapping.text_of(hints.get('type')) == '1'
     return [row_to_item(r, movie, identifier) for r in search(hints, movie)]
 
@@ -700,12 +743,6 @@ def rematch(hints, identifier):
         found = parse_key(key) if key else None
         if not found or found[0] not in ('movie', 'show'):
             continue
-        if via_metamirror():
-            try:
-                item = mmtmdb.item(found, identifier)
-            except mmtmdb.Unavailable:
-                return None
-            return [item] if item else None
         record = load_movie(found[1]) if found[0] == 'movie' else \
             load_show(found[1])
         if not record:
@@ -730,8 +767,6 @@ def season_or_episode(hints, identifier):
             break
     if show_id is None:
         return None
-    if via_metamirror():
-        return mmtmdb.season_or_episode(show_id, hints, identifier)
     show = load_show(show_id)
     if not show:
         return []

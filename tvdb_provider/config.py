@@ -282,9 +282,9 @@ class Config(object):
                                      plex_fallback)
     # TMDB's data through a metamirror server, for installs without
     # TMDB_API_KEY (see mmtmdb.py): the Fix Match fallback, items matched
-    # to TMDB, and TMDB's rating and tagline. TMDB_API_KEY, when set,
-    # goes straight to TMDB and these are ignored. The key is one shared
-    # key that only gives TMDB's data; it is not a secret.
+    # to TMDB, and TMDB's ratings, taglines and reviews. TMDB_API_KEY,
+    # when set, goes straight to TMDB and these are ignored. The key is one
+    # shared key that only gives TMDB's data; it is not a secret.
     metamirror = _bool('TVDB_METAMIRROR', False)
     metamirror_url = _str('METAMIRROR_URL', METAMIRROR_URL).strip()
     metamirror_key = _str('METAMIRROR_KEY', METAMIRROR_KEY).strip()

@@ -4944,13 +4944,17 @@ class PlexRecordTest(unittest.TestCase):
 
 class MetamirrorRouteTest(unittest.TestCase):
     """TMDB's data through metamirror (TVDB_METAMIRROR, no TMDB key).
-    metamirror is scripted with answers shaped like the real ones
-    (checked against Michael's server on 2026-12-27)."""
+    metamirror serves TMDB's own API at /api/v1/tmdb/3, so it is scripted
+    with TmdbFallbackTest's TMDB answers; its errors are shaped like the
+    real ones (checked against Michael's server on 2026-12-27)."""
 
     ID = 'tv.plex.agents.custom.tvdb'
     MID = 'tv.plex.agents.custom.tvdb.movies'
-    MMI = 'tv.plex.agents.custom.metamirror.public'
     KEY = 'mm_test'
+    BASE = 'http://mm.example:8090/api/v1/tmdb/3/'
+    NOT_FOUND = {'success': False, 'status_code': 34,
+                 'status_message': 'The resource you requested could not '
+                                   'be found.'}
 
     class Resp(object):
         def __init__(self, status, body, headers=None):
@@ -4958,123 +4962,52 @@ class MetamirrorRouteTest(unittest.TestCase):
             self.headers = headers or {}
 
         def json(self):
+            if self.body is None:
+                raise ValueError('not JSON')
             return self.body
-
-    def mc(self, rows, field='Metadata'):
-        return {'MediaContainer': {field: rows, 'size': len(rows)}}
 
     def setUp(self):
         from tvdb_provider import app as app_mod, mmtmdb, series, tmdbmeta
         self.mmtmdb, self.tmdbmeta = mmtmdb, tmdbmeta
-        self.posts, self.gets, self.tmdb_calls = [], [], []
-        self.status = 200
-        mi, si = self.MMI + '.movie', self.MMI
-        movie = {'ratingKey': 'movie-136676',
-                 'key': '/library/metadata/movie-136676',
-                 'guid': mi + '://movie/movie-136676', 'type': 'movie',
-                 'title': 'Yellow Mirror', 'year': 2026, 'summary': 'Lamp.',
-                 'thumb': 'https://image.tmdb.org/t/p/original/p.jpg',
-                 'Guid': [{'id': 'imdb://tt43141030'},
-                          {'id': 'tmdb://1729723'}],
-                 'Role': [{'tag': 'Dan Castellaneta'}]}
-        show = {'ratingKey': 'show-136548-l9',
-                'key': '/library/metadata/show-136548-l9',
-                'guid': si + '://show/show-136548-l9', 'type': 'show',
-                'title': 'Breaking Bad', 'year': 2008,
-                'Guid': [{'id': 'tmdb://1396'}, {'id': 'tvdb://81189'}]}
-        season = {'ratingKey': 'season-53282-l9',
-                  'key': '/library/metadata/season-53282-l9',
-                  'guid': si + '://season/season-53282-l9',
-                  'parentRatingKey': 'show-136548-l9',
-                  'parentKey': '/library/metadata/show-136548-l9',
-                  'parentGuid': si + '://show/show-136548-l9',
-                  'index': 1, 'type': 'season', 'title': 'Season 1'}
-        episodes = [{'ratingKey': 'ep-7546%d-l9' % n,
-                     'key': '/library/metadata/ep-7546%d-l9' % n,
-                     'guid': si + '://episode/ep-7546%d-l9' % n,
-                     'parentRatingKey': 'season-53282-l9',
-                     'parentGuid': si + '://season/season-53282-l9',
-                     'grandparentRatingKey': 'show-136548-l9',
-                     'grandparentGuid': si + '://show/show-136548-l9',
-                     'index': n, 'parentIndex': 1, 'type': 'episode',
-                     'title': ['Pilot', "Cat's in the Bag..."][n - 1]}
-                    for n in (1, 2)]
-        art = [{'type': 'coverPoster',
-                'url': 'https://image.tmdb.org/t/p/original/p.jpg'}]
+        self.calls, self.status = [], 200
         self.paths = {
-            '/provider/movie/library/metadata/movie-136676': self.mc([movie]),
-            '/provider/movie/library/metadata/movie-136676/images':
-                self.mc(art, 'Image'),
-            '/provider/tv/library/metadata/show-136548-l9': self.mc([show]),
-            '/provider/tv/library/metadata/show-136548-l9/children':
-                self.mc([season]),
-            '/provider/tv/library/metadata/show-136548-l9/grandchildren':
-                self.mc(episodes),
-            '/provider/tv/library/metadata/season-53282-l9': self.mc([season]),
-            '/provider/tv/library/metadata/season-53282-l9/children':
-                self.mc(episodes),
-            '/provider/tv/library/metadata/ep-75461-l9': self.mc(episodes[:1]),
-            '/provider/tv/library/metadata/ep-75462-l9': self.mc(episodes[1:]),
-            '/api/v1/lookup': {'fields': {
-                'rating': {'origin': 'tmdb', 'value': 8.963},
-                'tagline': {'origin': 'tmdb', 'value': 'Change the equation.'},
-                'title': {'origin': 'tmdb', 'value': 'Breaking Bad'}}},
-        }
-        self.matches = {
-            ('movie', 'tmdb://1729723'): [movie],
-            ('tv', 'tmdb://1396'): [show],
-            ('movie', 'Yellow Mirror'): [dict(movie, score=100), {
-                'ratingKey': 'movie-9', 'type': 'movie', 'title': 'No ids',
-                'year': 2026}],
-            ('tv', 'Breaking Bad'): [dict(show, score=100)],
+            'movie/603': TmdbFallbackTest.MATRIX,
+            'movie/603/reviews': {'results': [{
+                'author': 'GeekMasher', 'content': 'A **classic**.',
+                'created_at': '2020-01-01', 'url': 'https://www.themoviedb'
+                '.org/review/1'}]},
+            'tv/1396': dict(TmdbFallbackTest.BB, tagline='Change the '
+                            'equation.', vote_average=8.963,
+                            vote_count=19417),
+            'tv/1396/season/1': TmdbFallbackTest.SEASON1,
+            'search/movie': {'results': [
+                {'id': 1729723, 'title': 'Yellow Mirror',
+                 'release_date': '2026-03-01', 'poster_path': '/y.jpg'}]},
         }
         test = self
 
-        def strip(url):
-            path = url.split('://', 1)[1].split('/', 1)[1]
-            path = '/' + path
-            prefix = '/p/%s' % test.KEY
-            return path[len(prefix):] if path.startswith(prefix) else path
-
         class Session(object):
             def get(self, url, params=None, headers=None, timeout=None):
-                path = strip(url)
-                test.gets.append((path, dict(params or {}),
-                                  dict(headers or {})))
-                if test.status != 200:
-                    return test.Resp(test.status, {},
-                                     {'Retry-After': '7'})
-                if path in test.paths:
-                    return test.Resp(200, test.paths[path])
-                return test.Resp(404, {})
-
-            def post(self, url, json=None, params=None, headers=None,
-                     timeout=None):
-                path = strip(url)
-                test.posts.append((path, dict(json or {}),
+                test.calls.append((url, dict(params or {}),
                                    dict(headers or {})))
                 if test.status != 200:
-                    return test.Resp(test.status, {},
+                    return test.Resp(test.status, {'error': 'slow down'},
                                      {'Retry-After': '7'})
-                kind = 'movie' if '/provider/movie/' in path else 'tv'
-                hint = (json or {}).get('guid') or (json or {}).get('title')
-                return test.Resp(200, test.mc(test.matches.get(
-                    (kind, hint), [])))
+                if not url.startswith(test.BASE):
+                    return test.Resp(404, None)       # Flask's HTML page
+                path = url[len(test.BASE):]
+                if path in test.paths:
+                    return test.Resp(200, test.paths[path],
+                                     {'X-Metamirror-Cache': 'hit'})
+                return test.Resp(404, test.NOT_FOUND)
 
-        class TmdbSession(object):
-            def get(self, url, params=None, headers=None, timeout=None):
-                test.tmdb_calls.append(url)
-                return test.Resp(404, {})
-
-        mmtmdb._cache.clear()
         tmdbmeta._cache.clear()
-        mmtmdb._pause['until'] = 0.0
+        mmtmdb._pause.update(until=0.0)
         patches = [
-            mock.patch.object(mmtmdb, '_session', Session()),
-            mock.patch.object(tmdbmeta, '_session', TmdbSession()),
+            mock.patch.object(tmdbmeta, '_session', Session()),
             mock.patch.multiple(series.config, tmdb_key='',
                                 metamirror=True,
-                                metamirror_url='http://mm.example:8090',
+                                metamirror_url='http://mm.example:8090/',
                                 metamirror_key=self.KEY,
                                 metamirror_enrich=True,
                                 plex_token='', plex_fallback=True,
@@ -5098,7 +5031,8 @@ class MetamirrorRouteTest(unittest.TestCase):
         return r.get_json()['MediaContainer'].get('Metadata', [])
 
     def get(self, path):
-        r = self.client.get(path, headers={'X-Plex-Language': 'en-US'})
+        r = self.client.get(path, headers={'X-Plex-Language': 'en-US',
+                                           'X-Plex-Country': 'US'})
         return r.status_code, r.get_json()
 
     def rows(self, body, field='Metadata'):
@@ -5109,86 +5043,65 @@ class MetamirrorRouteTest(unittest.TestCase):
         self.assertEqual(got[0]['ratingKey'], 'tmdbm-1729723')
         self.assertEqual(got[0]['guid'], self.MID + '://movie/tmdbm-1729723')
         self.assertEqual(got[0]['score'], 81)
-        self.assertTrue(got[0]['summary'].startswith('[From TMDB] '))
-        # A row without a TMDB id isn't offered.
-        self.assertEqual(len(got), 1)
-        self.assertEqual(self.tmdb_calls, [])
-        path, body, headers = self.posts[-1]
-        self.assertEqual(path, '/provider/movie/library/metadata/matches')
-        self.assertEqual(body.get('manual'), 1)
+        url, params, headers = self.calls[-1]
+        self.assertEqual(url, self.BASE + 'search/movie')
+        self.assertEqual(params.get('query'), 'Yellow Mirror')
         self.assertEqual(headers.get('X-Api-Key'), self.KEY)
+        self.assertNotIn('api_key', params)
+        self.assertNotIn('Authorization', headers)
 
     def test_automatic_matches_never_ask_metamirror(self):
         self.assertEqual(self.post(type=1, title='Yellow Mirror', year=2026),
                          [])
-        self.assertEqual(self.posts, [])
+        self.assertEqual(self.calls, [])
 
     def test_a_tmdb_key_goes_straight_to_tmdb(self):
         from tvdb_provider import series
-        with mock.patch.object(series.config, 'tmdb_key', 'eyJtest'):
-            self.post(type=1, title='Yellow Mirror', year=2026, manual=1)
+        with mock.patch.multiple(series.config, tmdb_key='eyJtest',
+                                 tmdb_base='https://api.themoviedb.org/3'):
             self.assertEqual(self.tmdbmeta.route(), 'direct')
-        self.assertEqual(self.posts, [])
-        self.assertTrue(self.tmdb_calls)
+            self.post(type=1, title='Yellow Mirror', year=2026, manual=1)
+        url, params, headers = self.calls[-1]
+        self.assertTrue(url.startswith('https://api.themoviedb.org/3/'))
+        self.assertEqual(headers.get('Authorization'), 'Bearer eyJtest')
+        self.assertNotIn('X-Api-Key', headers)
 
     def test_off_means_no_tmdb(self):
         from tvdb_provider import series
         with mock.patch.object(series.config, 'metamirror', False):
             self.assertIsNone(self.tmdbmeta.route())
             self.assertFalse(self.tmdbmeta.searchable())
+            self.assertIsNone(self.tmdbmeta.get('movie/603'))
+        self.assertEqual(self.calls, [])
 
-    def test_movie_served_under_our_keys(self):
-        status, body = self.get('/tvdb/movies/library/metadata/tmdbm-1729723')
+    def test_movie_and_show_served_under_our_keys(self):
+        status, body = self.get('/tvdb/movies/library/metadata/tmdbm-603')
         self.assertEqual(status, 200)
         item = self.rows(body)[0]
-        self.assertEqual(item['ratingKey'], 'tmdbm-1729723')
-        self.assertEqual(item['key'], '/library/metadata/tmdbm-1729723')
-        self.assertEqual(item['guid'], self.MID + '://movie/tmdbm-1729723')
-        self.assertEqual(item['Role'], [{'tag': 'Dan Castellaneta'}])
+        self.assertEqual(item['ratingKey'], 'tmdbm-603')
+        self.assertEqual(item['title'], 'The Matrix')
         self.assertNotIn('metamirror', json.dumps(body))
-        status, body = self.get(
-            '/tvdb/movies/library/metadata/tmdbm-1729723/images')
-        self.assertEqual(status, 200)
-        self.assertEqual(self.rows(body, 'Image')[0]['type'], 'coverPoster')
-
-    def test_show_seasons_and_episodes_under_our_keys(self):
-        status, body = self.get('/tvdb/library/metadata/tmdbs-1396')
-        self.assertEqual(self.rows(body)[0]['ratingKey'], 'tmdbs-1396')
-        status, body = self.get('/tvdb/library/metadata/tmdbs-1396/children')
-        season = self.rows(body)[0]
-        self.assertEqual(season['ratingKey'], 'tmdbs-1396-s1')
-        self.assertEqual(season['parentRatingKey'], 'tmdbs-1396')
-        self.assertEqual(season['parentGuid'], self.ID + '://show/tmdbs-1396')
         status, body = self.get(
             '/tvdb/library/metadata/tmdbs-1396-s1/children')
         eps = self.rows(body)
         self.assertEqual([e['ratingKey'] for e in eps],
                          ['tmdbs-1396-s1-e1', 'tmdbs-1396-s1-e2'])
-        self.assertEqual(eps[0]['parentRatingKey'], 'tmdbs-1396-s1')
-        self.assertEqual(eps[0]['grandparentRatingKey'], 'tmdbs-1396')
-        self.assertEqual(eps[0]['guid'],
-                         self.ID + '://episode/tmdbs-1396-s1-e1')
-        status, body = self.get(
-            '/tvdb/library/metadata/tmdbs-1396/grandchildren')
-        self.assertEqual(len(self.rows(body)), 2)
-        status, body = self.get('/tvdb/library/metadata/tmdbs-1396-s1-e1')
-        self.assertEqual(self.rows(body)[0]['title'], 'Pilot')
-        self.assertNotIn('metamirror', json.dumps(body))
-        self.assertEqual(
-            self.get('/tvdb/library/metadata/tmdbs-1396-s9')[0], 404)
 
-    def test_season_and_episode_match_under_a_tmdb_show(self):
-        got = self.post('/tvdb', type=3, index=1,
-                        parentGuid=self.ID + '://show/tmdbs-1396')
-        self.assertEqual(got[0]['ratingKey'], 'tmdbs-1396-s1')
-        got = self.post('/tvdb', type=4, index=2, parentIndex=1,
-                        grandparentGuid=self.ID + '://show/tmdbs-1396')
-        self.assertEqual(got[0]['ratingKey'], 'tmdbs-1396-s1-e2')
+    def test_tmdb_not_found_is_404_and_cached(self):
+        status, _ = self.get('/tvdb/movies/library/metadata/tmdbm-9')
+        self.assertEqual(status, 404)
+        calls = len(self.calls)
+        self.get('/tvdb/movies/library/metadata/tmdbm-9')
+        self.assertEqual(len(self.calls), calls)
+        self.assertFalse(self.mmtmdb.paused())
 
-    def test_a_refresh_rematches_through_metamirror(self):
-        got = self.post(type=1, title='Yellow Mirror', year=2026,
-                        guid=self.MID + '://movie/tmdbm-1729723')
-        self.assertEqual(got[0]['ratingKey'], 'tmdbm-1729723')
+    def test_a_metamirror_without_the_api_pauses_and_answers_503(self):
+        from tvdb_provider import series
+        with mock.patch.object(series.config, 'metamirror_url',
+                               'http://old.example'):
+            status, _ = self.get('/tvdb/movies/library/metadata/tmdbm-603')
+        self.assertEqual(status, 503)
+        self.assertTrue(self.mmtmdb.paused())
 
     def test_rate_limited_pauses_and_answers_503(self):
         self.status = 429
@@ -5197,46 +5110,63 @@ class MetamirrorRouteTest(unittest.TestCase):
         self.assertTrue(self.mmtmdb.paused())
         left = self.mmtmdb._pause['until'] - time.time()
         self.assertTrue(5 < left <= 7, left)
-        calls = len(self.posts) + len(self.gets)
-        status, _ = self.get('/tvdb/movies/library/metadata/tmdbm-1729723')
+        calls = len(self.calls)
+        status, _ = self.get('/tvdb/movies/library/metadata/tmdbm-603')
         self.assertEqual(status, 503)
         # Paused: nothing more is sent until the wait is over.
-        self.assertEqual(len(self.posts) + len(self.gets), calls)
+        self.assertEqual(len(self.calls), calls)
+        self.status = 200
+        self.mmtmdb._pause.update(until=0.0)
+        self.assertEqual(
+            self.get('/tvdb/movies/library/metadata/tmdbm-603')[0], 200)
 
-    def test_rating_and_tagline_for_enrichment(self):
-        from tvdb_provider import enrich
+    def test_enrichment_ratings_taglines_reviews_and_episodes(self):
+        from tvdb_provider import enrich, mapping
         self.assertTrue(enrich.tmdb_available())
-        data = enrich.tmdb_details('tv', '1396')
-        self.assertEqual(data['tagline'], 'Change the equation.')
-        self.assertEqual(enrich.tmdb_rating(data)['value'], 9.0)
-        path, params, headers = self.gets[-1]
-        self.assertEqual(path, '/api/v1/lookup')
-        self.assertEqual(params, {'type': 'show', 'tmdb': '1396'})
-        self.assertEqual(headers.get('X-Api-Key'), self.KEY)
+        show = {'remoteIds': [{'type': mapping.TMDB_TV, 'id': '1396'}]}
+        movie = {'remoteIds': [{'type': mapping.TMDB_MOVIE, 'id': '603'}]}
+        self.assertEqual(enrich.tagline('show', show), 'Change the equation.')
+        self.assertEqual(enrich.ratings('show', '81189', show)[0]['value'],
+                         9.0)
+        got = enrich.reviews(movie)
+        self.assertEqual(got[0]['source'], 'GeekMasher')
+        self.assertEqual(got[0]['text'], 'A classic.')
+        self.assertEqual(enrich.episode_rating(show, 1, 1), [])  # no votes
+        for url, _, headers in self.calls:
+            self.assertTrue(url.startswith(self.BASE), url)
+            self.assertEqual(headers.get('X-Api-Key'), self.KEY)
 
     def test_enrichment_can_be_switched_off_alone(self):
-        from tvdb_provider import enrich, series
+        from tvdb_provider import enrich, mapping, series
         with mock.patch.object(series.config, 'metamirror_enrich', False):
             self.assertFalse(enrich.tmdb_available())
             self.assertIsNone(enrich.tmdb_details('tv', '1396'))
+            self.assertEqual(enrich.reviews({'remoteIds': [
+                {'type': mapping.TMDB_MOVIE, 'id': '603'}]}), [])
+            # Fix Match still lists TMDB.
+            self.assertTrue(self.tmdbmeta.searchable())
 
     def test_the_key_never_reaches_the_log(self):
+        from tvdb_provider import series
+
         class Down(object):
             def get(self, *a, **k):
                 raise requests.ConnectionError('https://x/p/mm_test/...')
-            post = get
-        with mock.patch.object(self.mmtmdb, '_session', Down()), \
-                self.assertLogs('tvdb_provider.mmtmdb', 'INFO') as logs:
-            self.assertEqual(self.post(type=1, title='Yellow Mirror',
-                                       year=2026, manual=1), [])
-        text = '\n'.join(logs.output)
-        self.assertIn('<key>', text)
-        self.assertNotIn(self.KEY, text)
+        with mock.patch.object(series.config, 'metamirror_key',
+                               'mm_secret'), \
+                mock.patch.object(self.tmdbmeta, '_session', Down()), \
+                self.assertLogs('tvdb_provider', 'INFO') as logs:
+            self.assertEqual(self.get(
+                '/tvdb/movies/library/metadata/tmdbm-603')[0], 503)
+        self.assertNotIn('mm_secret', '\n'.join(logs.output))
+        self.assertNotIn('mm_test', '\n'.join(logs.output))
 
     def test_health_names_the_route(self):
+        self.get('/tvdb/movies/library/metadata/tmdbm-603')
         r = self.client.get('/health').get_json()
         self.assertEqual(r['tmdbRoute'], 'metamirror')
         self.assertIn('tmdb', r['fallback'])
+        self.assertGreaterEqual(r['metamirror']['cached'], 1)
         self.assertNotIn(self.KEY, json.dumps(r))
 
 

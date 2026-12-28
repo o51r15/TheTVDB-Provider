@@ -7,7 +7,8 @@ agents show all four, and users switching to this provider miss them
     ratings   Plex's metadata service (PLEX_TOKEN): the IMDb, Rotten
               Tomatoes and TMDB ratings Plex's agents show, for the same
               title by its TheTVDB or TMDB id. Else TMDB's own rating
-              (TMDB_API_KEY). PLEX_RATINGS and TMDB_RATINGS turn each off.
+              (TMDB_API_KEY, or metamirror's copy of TMDB without one).
+              PLEX_RATINGS and TMDB_RATINGS turn each off.
               Episodes: TMDB's, in aired order only (TMDB has no other).
     tagline   TMDB (in the library's language). TMDB_TAGLINES.
     theme     Plex's service: its record carries a signed link to the
@@ -81,12 +82,10 @@ def plex_record(kind, guid):
 
 
 def tmdb_details(kind, tmdb_id):
-    """TMDB's plain details ('tv' or 'movie'), in the library's language.
-    Without a TMDB key, metamirror's rating and tagline (mmtmdb.py)."""
-    if not tmdb_id:
+    """TMDB's plain details ('tv' or 'movie'), in the library's language:
+    from TMDB, or through metamirror without a TMDB key (mmtmdb.py)."""
+    if not tmdb_id or not tmdb_available():
         return None
-    if not config.tmdb_key:
-        return mmtmdb.details(kind, tmdb_id)
     return tmdbmeta.get('%s/%s' % (kind, tmdb_id),
                         {'language': tmdbmeta._language()})
 
@@ -154,7 +153,7 @@ def ratings(kind, tvdb_id=None, record=None):
 
 def episode_rating(record, season_no, number):
     """TMDB's rating for an episode, by its aired season and number."""
-    if 'tmdb' not in config.rating_sources or not config.tmdb_key:
+    if 'tmdb' not in config.rating_sources or not tmdb_available():
         return []
     tmdb_id = remote_id(record, mapping.TMDB_TV)
     if not tmdb_id or season_no is None or number is None:
@@ -209,7 +208,7 @@ def plain(text, limit=REVIEW_CHARS):
 def reviews(record):
     """TMDB's user reviews for a movie as Plex Review entries, newest
     first, at most TMDB_REVIEWS_MAX."""
-    if not config.tmdb_reviews or not config.tmdb_key or \
+    if not config.tmdb_reviews or not tmdb_available() or \
             config.tmdb_reviews_max < 1:
         return []
     tmdb_id = remote_id(record, mapping.TMDB_MOVIE)
