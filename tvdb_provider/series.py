@@ -2350,6 +2350,31 @@ def make_tv_provider(name, identifier, title, media='tv'):
             'Image': art,
         }})
 
+    @bp.route('/names', methods=['GET'])
+    def names_route():
+        """The names of the shows TheTVDB has, 500 a page: [id, year, names].
+
+        For an app that keeps a list of them, to tell what isn't worth a
+        search. Pages run by id, so new shows are on the last ones; one
+        past the end is empty. Each page is one call to TheTVDB.
+        """
+        page = request.args.get('page') or '0'
+        if not (page.isascii() and page.isdigit() and len(page) < 7):
+            return jsonify({'error': 'bad page'}), 400
+        rows = None if upstream_down() else tvdb.series_page(int(page))
+        if rows is None:
+            return come_back(jsonify({'error': 'TheTVDB did not answer'}),
+                             tvdb.busy_for())
+        out = []
+        for r in rows:
+            names = [r.get('name')] + [
+                a.get('name') for a in r.get('aliases') or []
+                if isinstance(a, dict)]
+            year = str(r.get('firstAired') or '')[:4]
+            out.append([r.get('id'), int(year) if year.isdigit() else 0,
+                        [n for n in dict.fromkeys(names) if n]])
+        return jsonify({'page': int(page), 'shows': out})
+
     @bp.route('/selftest', methods=['GET'])
     def selftest_route():
         from . import selftest

@@ -681,6 +681,50 @@ class BusyAnswerTest(unittest.TestCase):
                                   ('45', '46'))
 
 
+class NamesTest(unittest.TestCase):
+    """The names of every show, a page at a time (/tvdb/names)."""
+
+    def ask(self, page, status=200, rows=()):
+        from tvdb_provider.app import create_app
+        tvdb.cache_clear()
+        self.addCleanup(tvdb.cache_clear)
+        self.asked = []
+
+        def get(url, params=None, **kwargs):
+            self.asked.append((url.rsplit('/', 1)[1], params))
+            return type('R', (), {
+                'status_code': status, 'headers': {'Retry-After': '45'},
+                'json': lambda self: {'data': list(rows)}})()
+        sess = type('S', (), {'get': staticmethod(get)})()
+        with mock.patch.object(tvdb, 'login', lambda force=False: 't'), \
+                mock.patch.object(tvdb, '_session', lambda: sess):
+            c = create_app().test_client()
+            return c.get('/tvdb/names?page=%s' % page), c
+
+    def test_a_page(self):
+        got, client = self.ask(3, rows=[
+            {'id': 7, 'name': 'Firefly', 'firstAired': '2002-09-20',
+             'aliases': [{'language': 'deu', 'name': 'Der Aufbruch'},
+                         {'language': 'eng', 'name': 'Firefly'}]},
+            {'id': 8, 'name': None, 'firstAired': '', 'aliases': None}])
+        self.assertEqual(got.get_json(), {'page': 3, 'shows': [
+            [7, 2002, ['Firefly', 'Der Aufbruch']], [8, 0, []]]})
+        self.assertEqual(self.asked, [('series', {'page': 3})])
+        key = ('series', (('page', 3),))
+        self.assertIs(tvdb._cache.get(key, 999), tvdb.MISSING)
+
+    def test_past_the_end_and_nonsense(self):
+        self.assertEqual(self.ask(999)[0].get_json()['shows'], [])
+        for bad in ('-1', 'x', '1' * 9):
+            self.assertEqual(self.ask(bad)[0].status_code, 400)
+            self.assertEqual(self.asked, [])
+
+    def test_a_busy_thetvdb_is_not_an_end(self):
+        got, _ = self.ask(1, status=429)
+        self.assertEqual(got.status_code, 503)
+        self.assertIn(got.headers.get('Retry-After'), ('45', '46'))
+
+
 class ThemeTest(unittest.TestCase):
     """Theme songs come from Plex's theme library, keyed by TheTVDB id."""
 

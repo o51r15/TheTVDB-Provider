@@ -231,7 +231,7 @@ def get_json(path, params=None, ttl=None, _retried_auth=False):
         return _fetch(path, params, key, ttl, _retried_auth)
 
 
-def _fetch(path, params, key, ttl, _retried_auth):
+def _fetch(path, params, key, ttl, _retried_auth, keep=True):
     token = login()
     if not token:
         return None
@@ -296,13 +296,24 @@ def _fetch(path, params, key, ttl, _retried_auth):
         if data is None:
             _cache.put(key, NEGATIVE)
             return None
-        _cache.put(key, data)
+        if keep:
+            _cache.put(key, data)
         return data
 
     # Transport or 5xx failure: deliberately NOT cached as negative. A
     # blip should not make a series look absent for the next five minutes.
     log.warning('%s failed after %d attempts: %s', path, config.retries, last)
     return None
+
+
+def series_page(page):
+    """One page (500) of every series there is, by id. Not cached: read in
+    turn by whoever keeps a list of names, and 350 of them would push the
+    shows out of the cache."""
+    params = {'page': page}
+    data = _fetch('series', params, ('series', (('page', page),)),
+                  config.cache_ttl, False, keep=False)
+    return data if isinstance(data, list) else None
 
 
 def get_paged(path, params=None, max_pages=None, ttl=None):

@@ -42,7 +42,7 @@ echo 'TVDB_PIN=' >> .env            # your subscriber PIN, if your key needs one
 docker compose up -d
 ```
 
-`http://your-server:8081/tvdb` should return a `MediaProvider` document, and `http://your-server:8081/orders` only answers if TheTVDB accepted your key. To update: `docker compose pull && docker compose up -d`.
+`http://your-server:8081/tvdb` should return a `MediaProvider` document, and `http://your-server:8081/orders` only answers if TheTVDB accepted your key. `/tvdb/names?page=0` lists the names of every show TheTVDB has, 500 a page, for apps that keep a list of them. To update: `docker compose pull && docker compose up -d`.
 
 On Unraid it's in Community Applications as tvdb-provider. On Windows, each release has a single-file exe, see [windows/README.md](windows/README.md). Running from source, image tags and ARM are on [Installation](https://github.com/o51r15/TheTVDB-Provider/wiki/Installation).
 
