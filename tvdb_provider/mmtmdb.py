@@ -73,6 +73,12 @@ def paused():
     return time.time() < _pause['until']
 
 
+def paused_for():
+    """Seconds until TMDB is asked again, or 0."""
+    left = _pause['until'] - time.time()
+    return int(left) + 1 if left > 0 else 0
+
+
 def _stop(seconds, why):
     _pause.update(until=time.time() + seconds, why=why)
     if why not in _warned:

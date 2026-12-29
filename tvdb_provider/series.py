@@ -1545,6 +1545,9 @@ def make_tv_provider(name, identifier, title, media='tv'):
     def not_found():
         # Never an empty 200. Plex treats an empty container as
         # authoritative and stops; an error it will retry.
+        if tvdb.busy_for():
+            # It refused to answer, which isn't the same as not having it.
+            return unavailable()
         return jsonify({'error': 'not found'}), 404
 
     def unavailable():
@@ -1555,14 +1558,28 @@ def make_tv_provider(name, identifier, title, media='tv'):
         item and reverting the library to its built-in agent. A 5xx it
         retries instead.
         """
+        busy = tvdb.busy_for()
+        if busy:
+            return come_back(jsonify({
+                'error': 'upstream busy',
+                'detail': 'TheTVDB asked to slow down; try again',
+            }), busy)
         return jsonify({
             'error': 'upstream unavailable',
             'detail': 'could not authenticate to TheTVDB; check '
                       'TVDB_API_KEY and TVDB_PIN',
         }), 503
 
+    def come_back(resp, seconds):
+        """The answer with how long to wait before asking again, when the
+        upstream said so."""
+        if seconds:
+            resp.headers['Retry-After'] = str(seconds)
+        return resp, 503
+
     def upstream_down():
-        return not tvdb.login()
+        # Nor is it asked while it wants to be left alone (a 429).
+        return tvdb.busy_for() > 0 or not tvdb.login()
 
     def load_series(series_id):
         """Extended record (+ translation), falling back to the base one.
@@ -1957,7 +1974,8 @@ def make_tv_provider(name, identifier, title, media='tv'):
         if status == 404:
             return not_found()
         if status != 200:
-            return jsonify({'error': 'TMDB unavailable'}), 503
+            return come_back(jsonify({'error': 'TMDB unavailable'}),
+                             tmdbmeta.busy_for())
         if tail == '/images':
             return jsonify({'MediaContainer': {
                 'offset': 0, 'totalSize': len(items), 'identifier': identifier,
@@ -2028,6 +2046,8 @@ def make_tv_provider(name, identifier, title, media='tv'):
                     manual), hints)
             else:
                 items = match_show(hints)
+            if not items and tvdb.busy_for():
+                return unavailable()
             # Fix Match only, and only when TheTVDB has no sure match: a
             # title TheTVDB has is never offered from Plex or TMDB, so a
             # library using this agent gets TheTVDB's data wherever there

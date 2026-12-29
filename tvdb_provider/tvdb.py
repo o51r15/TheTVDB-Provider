@@ -68,6 +68,31 @@ def cache_stats():
 
 def cache_clear():
     _cache.clear()
+    _busy['until'] = 0.0
+
+
+# --------------------------------------------------------------- rate limit
+
+# The longest 429 waited out while a caller waits for the answer.
+MAX_WAIT = 8
+# Until when TheTVDB asked to be left alone (a 429 and its Retry-After).
+_busy = {'until': 0.0}
+
+
+def _slow_down(resp, attempt):
+    """Note a 429 and return how long to wait for it."""
+    try:
+        wait = max(1.0, float(resp.headers.get('Retry-After')))
+    except (AttributeError, TypeError, ValueError):
+        wait = min(2 ** (attempt + 1), 10)
+    _busy['until'] = time.monotonic() + wait
+    return wait
+
+
+def busy_for():
+    """Seconds TheTVDB still wants to be left alone, or 0."""
+    left = _busy['until'] - time.monotonic()
+    return int(left) + 1 if left > 0 else 0
 
 
 # ---------------------------------------------------------------------- auth
@@ -235,6 +260,19 @@ def _fetch(path, params, key, ttl, _retried_auth):
             # Remember the absence, briefly.
             _cache.put(key, NEGATIVE)
             return None
+
+        if resp.status_code == 429:
+            # Too many requests says nothing about the show, so it is never
+            # cached as missing. A short wait is waited here; a longer one
+            # is passed on to the caller (busy_for).
+            wait = _slow_down(resp, attempt)
+            last = 'HTTP 429'
+            _cache.upstream_errors += 1
+            log.info('%s -> 429; TheTVDB asks to wait %.0fs', path, wait)
+            if wait > MAX_WAIT:
+                break
+            time.sleep(wait)
+            continue
 
         if resp.status_code >= 500:
             last = 'HTTP %s' % resp.status_code

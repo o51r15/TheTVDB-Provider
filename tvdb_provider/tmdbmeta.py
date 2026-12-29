@@ -99,6 +99,11 @@ def own_guid_key(value, identifier):
 
 # -------------------------------------------------------------- client
 
+def busy_for():
+    """Seconds until metamirror is asked for TMDB again, or 0."""
+    return 0 if direct() else mmtmdb.paused_for()
+
+
 def direct():
     """TMDB_API_KEY set: TMDB is asked directly."""
     return bool(config.tmdb_key)

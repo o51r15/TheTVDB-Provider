@@ -616,6 +616,71 @@ class ImageTest(unittest.TestCase):
             self.assertEqual(roles[n]['role'], 'R%d' % n)
             self.assertEqual(roles[n]['thumb'], "http://x/characterImage.jpg")
 
+class RateLimitTest(unittest.TestCase):
+    """A 429 is about us, not about the show."""
+
+    def setUp(self):
+        self.slept = []
+        for target, name, new in (
+                (tvdb, 'login', lambda force=False: 'token'),
+                (tvdb.time, 'sleep', self.slept.append)):
+            patch = mock.patch.object(target, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+        tvdb.cache_clear()
+        self.addCleanup(tvdb.cache_clear)
+
+    def answers(self, *given):
+        def reply(status, headers=None, data=None):
+            return mock.Mock(status_code=status, headers=headers or {},
+                             json=lambda: {'data': data})
+        sess = mock.Mock()
+        sess.get.side_effect = [reply(*g) for g in given]
+        patch = mock.patch.object(tvdb, '_session', lambda: sess)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return sess
+
+    def test_a_short_wait_is_waited(self):
+        self.answers((429, {'Retry-After': '3'}), (200, None, {'id': 1}))
+        self.assertEqual(tvdb.get_json('series/1'), {'id': 1})
+        self.assertEqual(self.slept, [3.0])
+
+    def test_a_long_one_is_passed_on_and_not_a_missing_show(self):
+        sess = self.answers((429, {'Retry-After': '45'}),
+                            (200, None, {'id': 1}))
+        self.assertIsNone(tvdb.get_json('series/1'))
+        self.assertEqual(self.slept, [])
+        self.assertIn(tvdb.busy_for(), (45, 46))
+        self.assertEqual(tvdb.get_json('series/1'), {'id': 1})
+        self.assertEqual(sess.get.call_count, 2)
+
+
+class BusyAnswerTest(unittest.TestCase):
+    """While TheTVDB wants to be left alone: 503 with the wait, never "no such
+    show" or an empty match."""
+
+    def test_the_wait_is_passed_on(self):
+        from tvdb_provider.app import create_app
+        client = create_app().test_client()
+        self.addCleanup(tvdb.cache_clear)
+
+        def refused(*args, **kwargs):
+            tvdb._busy['until'] = tvdb.time.monotonic() + 45
+            return None
+        for ask in (lambda: client.get('/tvdb/library/metadata/show-1'),
+                    lambda: client.post('/tvdb/library/metadata/matches',
+                                        json={'type': 2, 'title': 'X'})):
+            tvdb.cache_clear()
+            with mock.patch.object(tvdb, 'login', lambda force=False: 't'), \
+                    mock.patch.object(tvdb, 'get_json', refused):
+                for _ in range(2):  # refused meanwhile, and known before
+                    got = ask()
+                    self.assertEqual(got.status_code, 503)
+                    self.assertIn(got.headers.get('Retry-After'),
+                                  ('45', '46'))
+
+
 class ThemeTest(unittest.TestCase):
     """Theme songs come from Plex's theme library, keyed by TheTVDB id."""
 
