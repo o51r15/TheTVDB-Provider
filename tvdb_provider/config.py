@@ -163,9 +163,10 @@ class Config(object):
     # lists are about 1 MB of it).
     cache_file = _str('TVDB_CACHE_FILE', '').strip()
     cache_file_max_mb = max(1, _int('TVDB_CACHE_FILE_MAX_MB', 500))
-    # A v4 token is long-lived, but re-login on 401 is what actually keeps
-    # the provider up; this only forces a refresh before that happens.
-    token_ttl = _int('TVDB_TOKEN_TTL', 2592000)
+    # A v4 token lasts about a month. It is replaced after a week, well
+    # before TheTVDB would refuse it; a refusal (401) gets a new one too.
+    # Was 30 days up to 1.4.5, which trusted a token to its last hour.
+    token_ttl = _int('TVDB_TOKEN_TTL', 604800)
 
     # --- fanart.tv ---
     # Optional. With a key, fanart.tv's posters, backgrounds, logos and

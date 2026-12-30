@@ -3454,6 +3454,142 @@ class IdentifierTest(unittest.TestCase):
             self.assertEqual(len(app_mod.identifier_problems()), 1)
 
 
+class StaleTokenTest(unittest.TestCase):
+    """TheTVDB refusing the token (a 401 on a data call).
+
+    The re-login used to go back through get_json while get_json still
+    held that path's lock, so the request waited on itself for good, and
+    every later request for the same path queued behind it. Eight of
+    those and the provider answered nothing at all, /health included.
+    """
+
+    def setUp(self):
+        self.logins, self.gets, self.answers = [], [], []
+        self.old_refused = False
+        test = self
+
+        class Resp(object):
+            def __init__(self, code, body=None):
+                self.status_code, self._body, self.headers = code, body, {}
+
+            def json(self):
+                return self._body
+
+        class Session(object):
+            def post(self, url, **k):
+                test.logins.append(url)
+                return test.login_answer(len(test.logins))
+
+            def get(self, url, **k):
+                auth = k['headers']['Authorization']
+                test.gets.append(auth)
+                if test.answers:
+                    code = test.answers.pop(0)
+                elif test.old_refused and auth == 'Bearer old':
+                    code = 401
+                else:
+                    code = 200
+                return Resp(code, {'data': {'id': 1}})
+
+        self.Resp = Resp
+        self.login_answer = lambda n: Resp(
+            200, {'data': {'token': 'tok%d' % n}})
+        session = Session()
+        for p in (mock.patch.object(tvdb, '_session', lambda: session),
+                  mock.patch.dict(tvdb._token, {
+                      'value': 'old', 'at': time.time() - 3600,
+                      'down_until': 0}),
+                  mock.patch.dict(tvdb.last_login_failure, {'kind': None})):
+            p.start()
+            self.addCleanup(p.stop)
+        tvdb.cache_clear()
+        self.addCleanup(tvdb.cache_clear)
+
+    def call(self, path='series/1'):
+        """get_json on its own thread, so a hang fails the test instead of
+        stopping the run."""
+        import threading
+        out = []
+        thread = threading.Thread(
+            target=lambda: out.append(tvdb.get_json(path)), daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), 'get_json never returned')
+        return out[0]
+
+    def test_a_refused_token_is_replaced_and_the_call_answers(self):
+        self.answers = [401]
+        self.assertEqual(self.call(), {'id': 1})
+        self.assertEqual(len(self.logins), 1)
+        self.assertEqual(self.gets, ['Bearer old', 'Bearer tok1'])
+        # And the path isn't left locked for the next request.
+        tvdb.cache_clear()
+        self.assertEqual(self.call(), {'id': 1})
+
+    def test_refused_again_answers_nothing_and_is_not_remembered(self):
+        self.answers = [401, 401]
+        self.assertIsNone(self.call())
+        self.assertEqual(len(self.logins), 1)
+        # A refusal says nothing about the show: it isn't "gone".
+        self.assertFalse(tvdb.gone('series/1'))
+        # A token only just issued isn't swapped again: the refusal isn't
+        # about its age, and a login per request would be a flood.
+        self.answers = [401]
+        self.assertIsNone(self.call())
+        self.assertEqual(len(self.logins), 1)
+
+    def test_requests_sharing_a_stale_token_log_in_once(self):
+        import threading
+        self.old_refused = True
+        out = []
+        threads = [threading.Thread(
+            target=lambda n=n: out.append(tvdb.get_json('series/%d' % n)),
+            daemon=True) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(out, [{'id': 1}] * 8)
+        self.assertEqual(len(self.logins), 1)
+
+    def test_an_aged_token_is_kept_when_the_new_login_fails(self):
+        # Replaced after a week, but good for a month: TheTVDB's login
+        # being down at that moment must not take the provider down too.
+        import requests
+        tvdb._token['at'] = time.time() - tvdb.config.token_ttl - 1
+
+        def down(n):
+            raise requests.ConnectTimeout('timed out')
+        self.login_answer = down
+        self.assertEqual(tvdb.login(), 'old')
+        self.assertEqual(tvdb.login(), 'old')
+        self.assertEqual(len(self.logins), 1)
+        self.assertEqual(self.call(), {'id': 1})
+        self.assertEqual(self.gets, ['Bearer old'])
+        # Tried again after the pause, and replaced once that works.
+        self.login_answer = lambda n: self.Resp(
+            200, {'data': {'token': 'new'}})
+        real = time.time
+        with mock.patch.object(tvdb.time, 'time',
+                               lambda: real() + tvdb.LOGIN_BACKOFF + 1):
+            self.assertEqual(tvdb.login(), 'new')
+        self.assertEqual(len(self.logins), 2)
+
+    def test_a_rejected_key_is_not_tried_again_at_once(self):
+        tvdb._token['value'] = None
+        self.login_answer = lambda n: self.Resp(401, {})
+        self.assertIsNone(tvdb.login())
+        self.assertIsNone(tvdb.login())
+        self.assertIsNone(tvdb.login())
+        self.assertEqual(len(self.logins), 1)
+        self.assertEqual(tvdb.last_login_failure['kind'], 'rejected')
+        with mock.patch.object(tvdb.time, 'time',
+                               lambda: tvdb._token['down_until'] + 1):
+            tvdb.login()
+        self.assertEqual(len(self.logins), 2)
+
+
 class OutageTest(unittest.TestCase):
     """TheTVDB unreachable: answer 503 quickly, never an empty success."""
 

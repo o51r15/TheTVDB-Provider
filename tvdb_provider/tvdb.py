@@ -104,28 +104,43 @@ last_login_failure = {'kind': None}
 
 
 LOGIN_BACKOFF = 30
+# A token this new that is refused isn't refused for its age, so it isn't
+# swapped for another: that would be a login for every refused request.
+RELOGIN_MIN_AGE = 60
 
 
-def login(force=False):
+def login(force=False, refused=None):
     """Return a bearer token, logging in if needed.
 
     Raises nothing: a failure returns None so callers degrade to 'not
     found' rather than a 500, and the reason is logged.
 
-    After TheTVDB couldn't be reached, logins are not tried again for
-    LOGIN_BACKOFF seconds. Logins are one at a time, so with TheTVDB
-    hanging each waiting request used to sit out every timeout before it
-    (8 requests at 30 s: the last answered after 4 minutes, far past the
-    90 s Plex waits); now they answer 503 at once and Plex retries later.
+    After TheTVDB couldn't be reached or rejected the key, logins are not
+    tried again for LOGIN_BACKOFF seconds. Logins are one at a time, so
+    with TheTVDB hanging each waiting request used to sit out every
+    timeout before it (8 requests at 30 s: the last answered after 4
+    minutes, far past the 90 s Plex waits); now they answer 503 at once
+    and Plex retries later.
+
+    `refused` is a token TheTVDB just answered 401 to. If another request
+    has replaced it meanwhile, that newer token is the answer and nobody
+    logs in twice; otherwise it is dropped and a new one fetched.
     """
     if not force and time.time() < _token.get('down_until', 0):
         return None
     with _token_lock:
+        if refused is not None and _token['value'] == refused:
+            if time.time() - _token['at'] < RELOGIN_MIN_AGE:
+                return None
+            _token['value'] = None
         if not force and time.time() < _token.get('down_until', 0):
             return None
         if (_token['value'] and not force
                 and time.time() - _token['at'] < config.token_ttl):
             return _token['value']
+        # A token past TVDB_TOKEN_TTL that TheTVDB hasn't refused is still
+        # good (they last a month): if the new login fails it is kept.
+        old = None if force else _token['value']
 
         if not config.api_key:
             log.error('TVDB_API_KEY is not set; cannot authenticate')
@@ -144,19 +159,14 @@ def login(force=False):
                 timeout=config.timeout)
         except requests.RequestException as exc:
             log.error('login failed: %s', exc)
-            last_login_failure['kind'] = 'unreachable'
-            _token['down_until'] = time.time() + LOGIN_BACKOFF
-            return None
+            return _login_failed('unreachable', old)
 
         if resp.status_code >= 500:
             log.error('login failed: TheTVDB answered HTTP %s',
                       resp.status_code)
-            last_login_failure['kind'] = 'unreachable'
-            _token['down_until'] = time.time() + LOGIN_BACKOFF
-            return None
+            return _login_failed('unreachable', old)
 
         if resp.status_code != 200:
-            last_login_failure['kind'] = 'rejected'
             # 401 here means the key or the PIN is wrong, which retrying
             # does not fix. Say which: they are supplied separately and
             # the difference is not visible in a bare 401.
@@ -172,23 +182,45 @@ def login(force=False):
                           ' and TVDB_PIN' if config.pin else
                           ' (TVDB_PIN is unset; a user-supported project'
                           ' key needs a subscriber PIN)')
-            return None
+            return _login_failed('rejected', old)
 
         try:
             token = (resp.json().get('data') or {}).get('token')
-        except ValueError:
-            log.error('login returned a non-JSON body')
-            return None
-
+        except (ValueError, AttributeError):
+            token = None
+            log.error('login returned a body that is not TheTVDB\'s')
+        else:
+            if not token:
+                log.error('login succeeded but returned no token')
         if not token:
-            log.error('login succeeded but returned no token')
-            return None
+            # A 200 with no token in it (a proxy's page, say) is no
+            # answer from TheTVDB: wait like any other outage.
+            return _login_failed('unreachable', old)
 
         _token['value'] = token
         _token['at'] = time.time()
+        _token['down_until'] = 0
         last_login_failure['kind'] = None
         log.info('authenticated to TheTVDB')
         return token
+
+
+def _login_failed(kind, old):
+    """What login answers after a login that didn't work. Caller holds
+    the token lock.
+
+    No new login for LOGIN_BACKOFF seconds either way: every request
+    used to send its own, one behind the other, for a key that was going
+    to be refused again. With a token still in hand (`old`: one being
+    replaced for its age, not one TheTVDB refused) that token goes on
+    being used meanwhile; with none, requests answer 503 until then.
+    """
+    last_login_failure['kind'] = kind
+    if old:
+        _token['at'] = time.time() - config.token_ttl + LOGIN_BACKOFF
+        return old
+    _token['down_until'] = time.time() + LOGIN_BACKOFF
+    return None
 
 
 def _auth_header(token):
@@ -198,7 +230,7 @@ def _auth_header(token):
 
 # ------------------------------------------------------------------ requests
 
-def get_json(path, params=None, ttl=None, _retried_auth=False):
+def get_json(path, params=None, ttl=None):
     """GET a v4 path and return its `data`, or None.
 
     None covers every failure - timeout, 5xx, 404 alike. Callers must
@@ -229,10 +261,14 @@ def get_json(path, params=None, ttl=None, _retried_auth=False):
         if cached is not MISSING:
             _cache.coalesced += 1
             return cached
-        return _fetch(path, params, key, ttl, _retried_auth)
+        return _fetch(path, params, key)
 
 
-def _fetch(path, params, key, ttl, _retried_auth, keep=True):
+def _fetch(path, params, key, keep=True):
+    """One upstream GET, with retries. Called with the path's lock held
+    (get_json), so nothing in here may go back through get_json for the
+    same path: the lock isn't re-entrant, and a request that did so
+    waited on itself for good."""
     token = login()
     if not token:
         return None
@@ -245,17 +281,29 @@ def _fetch(path, params, key, ttl, _retried_auth, keep=True):
             resp = _session().get(url, params=params,
                                   headers=_auth_header(token),
                                   timeout=config.timeout)
+            if resp.status_code == 401:
+                # The token went stale earlier than TVDB_TOKEN_TTL
+                # claimed. One new token, and the same call again.
+                log.info('token rejected; re-authenticating')
+                fresh = login(refused=token)
+                if fresh:
+                    token = fresh
+                    _cache.upstream_calls += 1
+                    resp = _session().get(url, params=params,
+                                          headers=_auth_header(token),
+                                          timeout=config.timeout)
         except requests.RequestException as exc:
             last = str(exc)
             _cache.upstream_errors += 1
             time.sleep(min(2 ** attempt, 8))
             continue
 
-        if resp.status_code == 401 and not _retried_auth:
-            # The token went stale earlier than TVDB_TOKEN_TTL claimed.
-            log.info('token rejected; re-authenticating')
-            login(force=True)
-            return get_json(path, params, ttl, _retried_auth=True)
+        if resp.status_code == 401:
+            # Still refused, or no new token to be had. That says nothing
+            # about the record, so it is not remembered as missing.
+            _cache.upstream_errors += 1
+            log.warning('%s -> HTTP 401: TheTVDB refused the token', path)
+            return None
 
         if resp.status_code == 404:
             # Remember the absence, briefly.
@@ -313,7 +361,7 @@ def series_page(page):
     shows out of the cache."""
     params = {'page': page}
     data = _fetch('series', params, ('series', (('page', page),)),
-                  config.cache_ttl, False, keep=False)
+                  keep=False)
     return data if isinstance(data, list) else None
 
 
