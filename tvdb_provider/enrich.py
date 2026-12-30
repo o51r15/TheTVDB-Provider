@@ -37,6 +37,7 @@ import unicodedata
 from .cache_core import Cache, MISSING, NEGATIVE
 from .config import config
 from . import cache_store, locale, mapping, mmtmdb, plexmeta, tmdbmeta
+from .plexmeta import Unavailable
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +52,14 @@ _ID_RE = re.compile(r'^\d+$')
 
 
 def _cached(key, fetch):
+    """fetch()'s answer, remembered for a day: "nothing" (None) too.
+
+    A fetch that raises is not remembered. That has to include the
+    source not answering (Unavailable): up to 1.4.5 a timeout came back
+    as None like "nothing", so one bad minute at Plex's service or TMDB
+    meant no ratings, theme or cast photos for that title for a day,
+    kept across restarts by the cache file.
+    """
     found = _cache.get(key, TTL)
     if found is NEGATIVE:
         return None
@@ -58,6 +67,9 @@ def _cached(key, fetch):
         return found
     try:
         value = fetch()
+    except Unavailable as err:
+        log.info('%s: no answer (%s); asked again next time', key[0], err)
+        return None
     except Exception:       # an extra is never worth a failed response
         log.warning('%s failed', key[0], exc_info=True)
         return None
@@ -293,6 +305,8 @@ def _tmdb_cast(kind, tmdb_id):
         'tv/%s/aggregate_credits' % tmdb_id
     data = tmdbmeta.get(path, {'language': tmdbmeta._language()})
     if not isinstance(data, dict):
+        if tmdbmeta.failed():
+            raise Unavailable('TMDB')
         return None
     out, twice = {}, set()
     for person in data.get('cast') or []:

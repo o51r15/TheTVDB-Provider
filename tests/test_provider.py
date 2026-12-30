@@ -2738,6 +2738,28 @@ class FanartClientTest(unittest.TestCase):
         self.session(self.Resp(404))
         self.assertEqual(self.fanart._fetch('tv/1'), {})
 
+    def test_no_artwork_is_an_empty_object_and_only_that(self):
+        # fanart.tv answers a show or movie it has nothing for with a 200
+        # and {} (checked 2026-12-30). A 200 that isn't its JSON, or that
+        # carries an error of its own, used to count as that too, and was
+        # remembered for a day as "no artwork".
+        self.session(self.Resp(200, {}))
+        self.assertEqual(self.fanart._fetch('tv/1'), {})
+        for body in (None, ['a list'], {'status': 'error',
+                                        'error message': 'Not found'}):
+            self.session(self.Resp(200, body))
+            self.assertIsNone(self.fanart._fetch('tv/1'), body)
+
+    def test_a_failure_is_not_remembered_as_no_artwork(self):
+        self.fanart._cache.clear()
+        self.addCleanup(self.fanart._cache.clear)
+        mock.patch.object(self.fanart, '_down_until', [0.0]).start()
+        self.session(self.Resp(200, None))
+        self.assertEqual(self.fanart._get('tv/7'), {})
+        self.fanart._down_until[0] = 0.0
+        self.session(self.Resp(200, {'tvposter': [{'url': 'u'}]}))
+        self.assertEqual(self.fanart._get('tv/7'), {'tvposter': [{'url': 'u'}]})
+
     def test_key_sent_as_header_never_in_the_url(self):
         self.fanart.config.fanart_client_key = 'c'
         sess = self.session(self.Resp(200, {'name': 'x'}))
@@ -3993,6 +4015,7 @@ class TmdbFallbackTest(unittest.TestCase):
                     'Guid': [{'id': 'tmdb://1729723'}]}]}})
         tmdbmeta._cache.clear()
         patches = [
+            mock.patch.dict(tmdbmeta._pause, {'until': 0.0}),
             mock.patch.object(tmdbmeta, '_session', Session()),
             mock.patch.object(plexmeta, '_session', PlexSession()),
             mock.patch.multiple(series.config, tmdb_key='eyJtest',
@@ -4212,6 +4235,7 @@ class TmdbFallbackTest(unittest.TestCase):
         with mock.patch.object(self.tmdbmeta, '_session', Flaky()):
             self.assertEqual(self.get(path)[0], 503)
         self.tmdbmeta._cache.clear()
+        self.tmdbmeta._pause['until'] = 0.0
         status, body = self.get(path)
         self.assertEqual((status, body['MediaContainer']['totalSize']),
                          (200, 3))
@@ -4231,9 +4255,60 @@ class TmdbFallbackTest(unittest.TestCase):
                              503)
         # TMDB answering that the show has no such season is "no match".
         self.tmdbmeta._cache.clear()
+        self.tmdbmeta._pause['until'] = 0.0
         got = self.client.post(url, json=dict(hints, index=9))
         self.assertEqual(got.status_code, 200)
         self.assertEqual(got.get_json()['MediaContainer']['Metadata'], [])
+
+    def test_tmdb_down_is_asked_once_not_by_every_call(self):
+        # Each item asks TMDB several times for its extras (rating,
+        # tagline, cast, reviews). With TMDB unreachable every one of
+        # those waited out the timeout, on every item.
+        import requests
+        asked = []
+
+        class Down(object):
+            def get(self, url, **k):
+                asked.append(url)
+                raise requests.ConnectTimeout('timed out')
+        self.tmdbmeta._cache.clear()
+        with mock.patch.object(self.tmdbmeta, '_session', Down()):
+            for path in ('tv/1396', 'tv/1396/season/1', 'movie/603'):
+                self.assertIsNone(self.tmdbmeta.get(path))
+                self.assertTrue(self.tmdbmeta.failed())
+        self.assertEqual(len(asked), 1)
+        self.assertGreater(self.tmdbmeta.busy_for(), 0)
+        # Asked again once the pause is over, and nothing was remembered
+        # as missing meanwhile.
+        self.tmdbmeta._pause['until'] = 0.0
+        self.assertEqual(self.tmdbmeta.get('movie/603')['title'],
+                         'The Matrix')
+
+    def test_cast_photos_come_back_after_tmdb_did_not_answer(self):
+        # The cast fill kept "TMDB has no cast for this" for a day when
+        # TMDB had only failed to answer.
+        import requests
+        from tvdb_provider import enrich, series
+
+        class Down(object):
+            def get(self, url, **k):
+                raise requests.ConnectTimeout('timed out')
+        self.paths['tv/1396/aggregate_credits'] = {'cast': [{
+            'id': 17419, 'name': 'Bryan Cranston', 'profile_path': '/bc.jpg',
+            'roles': [{'character': 'Walter White'}]}]}
+        record = {'remoteIds': [{'id': '1396', 'type': 12}]}
+        enrich._cache.clear()
+        self.addCleanup(enrich._cache.clear)
+        with mock.patch.multiple(series.config, tmdb_cast_fill=True):
+            with mock.patch.object(self.tmdbmeta, '_session', Down()):
+                roles = enrich.fill_cast('show', record,
+                                         [{'tag': 'Bryan Cranston'}])
+            self.assertNotIn('thumb', roles[0])
+            self.tmdbmeta._pause['until'] = 0.0
+            roles = enrich.fill_cast('show', record,
+                                     [{'tag': 'Bryan Cranston'}])
+        self.assertEqual(roles[0].get('role'), 'Walter White')
+        self.assertTrue(roles[0]['thumb'].endswith('/bc.jpg'))
 
     def test_a_v3_key_never_reaches_a_log_line(self):
         import logging
@@ -5703,8 +5778,9 @@ class PlexRecordTest(unittest.TestCase):
             {'guid': 'plex://show/5d9c083b6c3e37001ecd5a51'}]}})
         record = {'MediaContainer': {'Metadata': [{'title': 'Kill la Kill', 'Guid': [{'id': guid_in_record}]}]}}
         with mock.patch.object(plexmeta.config, 'plex_token', 'tok'), \
+                mock.patch.dict(plexmeta._lookup_pause, {'until': 0.0}), \
                 mock.patch.object(plexmeta._session, 'post', post), \
-                mock.patch.object(plexmeta, 'get', lambda path, args=None: (200, record)):
+                mock.patch.object(plexmeta, 'get', lambda path, args=None, timeout=None: (200, record)):
             return plexmeta.record_by_guid('show', 'tvdb://272074')
 
     def test_same_id_is_taken(self):
@@ -5712,6 +5788,48 @@ class PlexRecordTest(unittest.TestCase):
 
     def test_a_near_miss_is_not(self):
         self.assertIsNone(self.answer('tvdb://999'))
+
+    def test_no_answer_is_not_remembered_as_no_record(self):
+        # Plex's service timing out came back as None, like "Plex has no
+        # such title", and enrich kept that for a day: no ratings and no
+        # theme for the show until then, across restarts with a cache
+        # file. Now it is asked again; but not for every item while the
+        # service is down, which would wait out the timeout each time.
+        import requests
+        from tvdb_provider import enrich, plexmeta
+        posts = []
+        record = {'MediaContainer': {'Metadata': [{
+            'title': 'Kill la Kill', 'theme': 'https://t/1.mp3',
+            'Guid': [{'id': 'tvdb://272074'}]}]}}
+
+        class R:
+            status_code = 200
+
+            def json(self):
+                return {'MediaContainer': {'Metadata': [
+                    {'guid': 'plex://show/5d9c083b6c3e37001ecd5a51'}]}}
+
+        def post(url, json=None, headers=None, timeout=None):
+            posts.append(timeout)
+            if len(posts) == 1:
+                raise requests.ConnectTimeout('timed out')
+            return R()
+        enrich._cache.clear()
+        self.addCleanup(enrich._cache.clear)
+        with mock.patch.object(plexmeta.config, 'plex_token', 'tok'), \
+                mock.patch.object(plexmeta.config, 'theme_music', True), \
+                mock.patch.dict(plexmeta._lookup_pause, {'until': 0.0}), \
+                mock.patch.object(plexmeta._session, 'post', post), \
+                mock.patch.object(plexmeta, 'get', lambda path, args=None, timeout=None: (200, record)):
+            self.assertEqual(enrich.theme(272074), '')
+            # Paused: the next items don't each wait for it.
+            self.assertEqual(enrich.theme(272074), '')
+            self.assertEqual(enrich.theme(1), '')
+            self.assertEqual(len(posts), 1)
+            # An extra never holds a response for the full timeout.
+            self.assertLessEqual(posts[0], 10)
+            plexmeta._lookup_pause['until'] = 0.0
+            self.assertEqual(enrich.theme(272074), 'https://t/1.mp3')
 
 
 class MetamirrorRouteTest(unittest.TestCase):

@@ -97,9 +97,15 @@ def _fetch(path):
             try:
                 value = resp.json()
             except ValueError:
-                return {}
+                value = None
             if not isinstance(value, dict) or value.get('status') == 'error':
-                return {}
+                # Not "no artwork", which fanart.tv answers as a 200 with
+                # an empty object (checked 2026-12-30). This is a page
+                # that isn't its JSON, or an error of its own: a failure,
+                # where it used to be remembered for a day as no artwork.
+                log.warning('fanart.tv %s answered something that is not '
+                            'its artwork list', path)
+                break
             return value
         if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
             time.sleep(1)

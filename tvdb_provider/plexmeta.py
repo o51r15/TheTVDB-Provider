@@ -28,6 +28,7 @@ The token is sent as a header and never appears in a URL or a log line.
 import logging
 import re
 import threading
+import time
 
 import requests
 
@@ -137,11 +138,12 @@ def _url(path):
     return '%s/%s' % (config.plex_base.rstrip('/'), path.lstrip('/'))
 
 
-def get(path, args=None):
+def get(path, args=None, timeout=None):
     """GET a path of Plex's service -> (status, JSON or None)."""
     try:
         resp = _session.get(_url(path), params=_params(args),
-                            headers=_headers(), timeout=config.timeout)
+                            headers=_headers(),
+                            timeout=timeout or config.timeout)
     except requests.RequestException as err:
         log.warning('Plex metadata %s failed: %s', path, err)
         return 503, None
@@ -204,9 +206,33 @@ def match(hints, identifier):
     return rewrite(items, identifier)
 
 
+class Unavailable(Exception):
+    """A source gave no usable answer, which is not the same as it having
+    nothing: a caller that remembers "nothing" must not remember this."""
+
+
+# record_by_guid, while Plex's service isn't answering it. Each lookup is
+# an extra on a show or movie; without the pause every item waited out
+# the timeout again, twice (ratings, then the theme).
+LOOKUP_TIMEOUT = 10
+LOOKUP_PAUSE = 60
+REFUSED_PAUSE = 300
+_lookup_pause = {'until': 0.0, 'why': ''}
+
+
+def _lookup_failed(why, seconds):
+    _lookup_pause.update(until=time.time() + seconds, why=why)
+    return Unavailable(why)
+
+
 def record_by_guid(kind, guid):
     """Plex's own record for an outside id ('tvdb://81189', 'tmdb://11307'),
-    as Plex's metadata service has it, or None.
+    as Plex's metadata service has it, or None when it has none.
+
+    Raises Unavailable when the service didn't answer or refused the
+    token (and for the next minute, or five after a refusal, without
+    asking again): up to 1.4.5 that was None too, and enrich remembered
+    it for a day as "Plex has no such title".
 
     The service's match search takes an outside id as the only hint and
     answers with the one title it belongs to; the record is then read by
@@ -216,28 +242,37 @@ def record_by_guid(kind, guid):
     """
     if not config.plex_token or not guid:
         return None
+    if time.time() < _lookup_pause['until']:
+        raise Unavailable(_lookup_pause['why'])
     body = {'type': 1 if kind == 'movie' else 2, 'guid': guid}
+    # An extra: it doesn't hold a response for the full TVDB_TIMEOUT.
+    timeout = min(config.timeout, LOOKUP_TIMEOUT)
     try:
         resp = _session.post(_url('/library/metadata/matches'), json=body,
-                             headers=_headers(), timeout=config.timeout)
+                             headers=_headers(), timeout=timeout)
     except requests.RequestException as err:
         log.info('Plex metadata lookup %s failed: %s', guid,
                  type(err).__name__)
-        return None
+        raise _lookup_failed(type(err).__name__, LOOKUP_PAUSE)
     if resp.status_code != 200:
         _note_status(resp.status_code)
-        return None
+        refused = resp.status_code in (401, 403)
+        raise _lookup_failed('HTTP %s' % resp.status_code,
+                             REFUSED_PAUSE if refused else LOOKUP_PAUSE)
     try:
         rows = (resp.json().get('MediaContainer') or {}).get('Metadata') or []
-    except ValueError:
-        return None
+    except (ValueError, AttributeError):
+        raise _lookup_failed('an answer that is not Plex\'s', LOOKUP_PAUSE)
     for row in rows[:1]:
         found = _PLEX_GUID_RE.match(mapping.text_of(row.get('guid')))
         if not found or found.group(1) != kind:
             continue
-        status, data = get('/library/metadata/%s' % found.group(2))
-        if status != 200 or not isinstance(data, dict):
+        status, data = get('/library/metadata/%s' % found.group(2),
+                           timeout=timeout)
+        if status == 404:
             return None
+        if status != 200 or not isinstance(data, dict):
+            raise _lookup_failed('HTTP %s' % status, LOOKUP_PAUSE)
         items = (data.get('MediaContainer') or {}).get('Metadata') or []
         record = items[0] if items and isinstance(items[0], dict) else None
         if record and guid in [mapping.text_of(g.get('id')) for g in

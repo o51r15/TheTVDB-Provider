@@ -28,6 +28,7 @@ JSON, so nothing below changes but the address and the key.
 import logging
 import re
 import threading
+import time
 
 import requests
 
@@ -99,9 +100,29 @@ def own_guid_key(value, identifier):
 
 # -------------------------------------------------------------- client
 
+# TMDB asked directly, while it isn't answering: the same rules metamirror
+# gets (mmtmdb.py). Every item makes several TMDB calls for its extras
+# (rating, tagline, cast, reviews); without a pause each of them waited
+# out the timeout again, on every item, for as long as TMDB was down.
+PAUSE, PAUSE_MAX = 30, 300
+_pause = {'until': 0.0}
+
+
+def _stop(seconds, why):
+    _pause['until'] = time.time() + seconds
+    if why not in _warned:
+        _warned.add(why)
+        log.warning('TMDB %s: TMDB calls paused for %ds', why, seconds)
+
+
+def _paused_for():
+    left = _pause['until'] - time.time()
+    return int(left) + 1 if left > 0 else 0
+
+
 def busy_for():
-    """Seconds until metamirror is asked for TMDB again, or 0."""
-    return 0 if direct() else mmtmdb.paused_for()
+    """Seconds until TMDB (or metamirror) is asked again, or 0."""
+    return _paused_for() if direct() else mmtmdb.paused_for()
 
 
 def direct():
@@ -156,7 +177,7 @@ def get(path, params=None):
     if cached is not MISSING:
         return cached
     mirror = not direct()
-    if mirror and mmtmdb.paused():
+    if mmtmdb.paused() if mirror else _paused_for():
         _local.failed = True
         return None
     base, auth, headers = _auth()
@@ -175,6 +196,8 @@ def get(path, params=None):
         log.warning('TMDB %s failed: %s', path, type(err).__name__)
         if mirror:
             mmtmdb.unreachable(err)
+        else:
+            _stop(PAUSE, 'unreachable (%s)' % type(err).__name__)
         _local.failed = True
         return None
     if mirror:
@@ -191,18 +214,26 @@ def get(path, params=None):
         _cache.put(key, NEGATIVE)
         return None
     elif resp.status_code != 200:
-        _note_status(resp.status_code)
-        log.info('TMDB %s answered %s', path, resp.status_code)
+        status = resp.status_code
+        _note_status(status)
+        log.info('TMDB %s answered %s', path, status)
+        if status in (429, 503):
+            _stop(mmtmdb._retry_after(resp), 'answered %s' % status)
+        elif status in (401, 403):
+            _stop(PAUSE_MAX, 'refused TMDB_API_KEY (%s)' % status)
+        elif status >= 500:
+            _stop(PAUSE, 'answered %s' % status)
+        # Any other status is about this one request, not about TMDB.
         _local.failed = True
         return None
     try:
         data = resp.json()
     except ValueError:
-        _local.failed = True
-        return None
+        data = None
     if isinstance(data, dict):
         _cache.put(key, data)
         return data
+    _local.failed = True        # a 200 that isn't TMDB's JSON
     return None
 
 
