@@ -4289,9 +4289,11 @@ class TmdbFallbackTest(unittest.TestCase):
         # TMDB had only failed to answer.
         import requests
         from tvdb_provider import enrich, series
+        waited = []
 
         class Down(object):
             def get(self, url, **k):
+                waited.append(k.get('timeout'))
                 raise requests.ConnectTimeout('timed out')
         self.paths['tv/1396/aggregate_credits'] = {'cast': [{
             'id': 17419, 'name': 'Bryan Cranston', 'profile_path': '/bc.jpg',
@@ -4304,6 +4306,8 @@ class TmdbFallbackTest(unittest.TestCase):
                 roles = enrich.fill_cast('show', record,
                                          [{'tag': 'Bryan Cranston'}])
             self.assertNotIn('thumb', roles[0])
+            # An extra: 10 seconds at most, not TVDB_TIMEOUT's 30.
+            self.assertEqual(waited, [10])
             self.tmdbmeta._pause['until'] = 0.0
             roles = enrich.fill_cast('show', record,
                                      [{'tag': 'Bryan Cranston'}])
@@ -5422,7 +5426,7 @@ class ParityTest(unittest.TestCase):
             mock.patch.object(enrich.config, 'tmdb_reviews', True),
             mock.patch.object(enrich.config, 'tmdb_reviews_max', 5),
             mock.patch.object(enrich.plexmeta, 'record_by_guid', lambda kind, guid: self.plex.get((kind, guid))),
-            mock.patch.object(enrich.tmdbmeta, 'get', lambda path, params=None: self.tmdb.get(path)),
+            mock.patch.object(enrich.tmdbmeta, 'get', lambda path, params=None, timeout=None: self.tmdb.get(path)),
             mock.patch.object(tvdb, 'series_extended', lambda sid, short=False: self.KLK if int(sid) == 272074 else None),
             mock.patch.object(tvdb, 'country_names', lambda: {'jpn': 'Japan', 'usa': 'United States of America'}),
         ]
@@ -5630,7 +5634,7 @@ class CastFillTest(unittest.TestCase):
         self.enrich, self.calls = enrich, []
         test = self
 
-        def get(path, params=None):
+        def get(path, params=None, timeout=None):
             test.calls.append(path)
             return {'movie/1234/credits': test.CREDITS,
                     'tv/46195/aggregate_credits': {'cast': [

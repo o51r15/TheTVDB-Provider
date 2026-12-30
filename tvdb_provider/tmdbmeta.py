@@ -162,10 +162,12 @@ def _note_status(status):
                     'TMDB results until it is replaced', status)
 
 
-def get(path, params=None):
+def get(path, params=None, timeout=None):
     """GET a TMDB path -> JSON dict, or None. Cached, misses too.
 
-    Straight from TMDB with a TMDB key, else through metamirror."""
+    Straight from TMDB with a TMDB key, else through metamirror.
+    `timeout` (seconds) for a call that shouldn't wait TVDB_TIMEOUT out:
+    the extras in enrich.py."""
     _local.failed = False
     if route() is None:
         return None
@@ -190,7 +192,8 @@ def get(path, params=None):
     url = '%s/%s' % (base.rstrip('/'), path.lstrip('/'))
     try:
         resp = _session.get(url, params=dict(params, **auth),
-                            headers=headers, timeout=config.timeout)
+                            headers=headers,
+                            timeout=timeout or config.timeout)
     except requests.RequestException as err:
         # Not the error's text: with a v3 key it holds the URL, key and all.
         log.warning('TMDB %s failed: %s', path, type(err).__name__)

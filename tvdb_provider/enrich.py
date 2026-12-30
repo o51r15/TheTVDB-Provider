@@ -51,6 +51,14 @@ REVIEW_CHARS = 700
 _ID_RE = re.compile(r'^\d+$')
 
 
+def _tmdb(path, params=None):
+    """A TMDB call for an extra: it waits 10 seconds at most, not
+    TVDB_TIMEOUT. An item's rating or tagline isn't worth holding its
+    response for half a minute while TMDB is slow."""
+    return tmdbmeta.get(path, params,
+                        timeout=min(config.timeout, plexmeta.LOOKUP_TIMEOUT))
+
+
 def _cached(key, fetch):
     """fetch()'s answer, remembered for a day: "nothing" (None) too.
 
@@ -103,8 +111,8 @@ def tmdb_details(kind, tmdb_id):
     from TMDB, or through metamirror without a TMDB key (mmtmdb.py)."""
     if not tmdb_id or not tmdb_available():
         return None
-    return tmdbmeta.get('%s/%s' % (kind, tmdb_id),
-                        {'language': tmdbmeta._language()})
+    return _tmdb('%s/%s' % (kind, tmdb_id),
+                 {'language': tmdbmeta._language()})
 
 
 def _plex_ratings(record):
@@ -175,8 +183,8 @@ def episode_rating(record, season_no, number):
     tmdb_id = remote_id(record, mapping.TMDB_TV)
     if not tmdb_id or season_no is None or number is None:
         return []
-    season = tmdbmeta.get('tv/%s/season/%d' % (tmdb_id, int(season_no)),
-                          {'language': tmdbmeta._language()})
+    season = _tmdb('tv/%s/season/%d' % (tmdb_id, int(season_no)),
+                   {'language': tmdbmeta._language()})
     for ep in (season or {}).get('episodes') or []:
         if isinstance(ep, dict) and ep.get('episode_number') == number:
             entry = tmdb_rating(ep)
@@ -264,13 +272,13 @@ def reviews(record):
     tmdb_id = remote_id(record, mapping.TMDB_MOVIE)
     if not tmdb_id:
         return []
-    data = tmdbmeta.get('movie/%s/reviews' % tmdb_id,
-                        {'language': tmdbmeta._language()})
+    data = _tmdb('movie/%s/reviews' % tmdb_id,
+                 {'language': tmdbmeta._language()})
     rows = [r for r in (data or {}).get('results') or []
             if isinstance(r, dict) and r.get('content')]
     if not rows and locale.request_language() != 'eng':
         # Most of TMDB's reviews are in English.
-        data = tmdbmeta.get('movie/%s/reviews' % tmdb_id)
+        data = _tmdb('movie/%s/reviews' % tmdb_id)
         rows = [r for r in (data or {}).get('results') or []
                 if isinstance(r, dict) and r.get('content')]
     rows.sort(key=lambda r: mapping.text_of(r.get('created_at')),
@@ -303,7 +311,7 @@ def _tmdb_cast(kind, tmdb_id):
     TMDB lists twice for different people is left out."""
     path = 'movie/%s/credits' % tmdb_id if kind == 'movie' else \
         'tv/%s/aggregate_credits' % tmdb_id
-    data = tmdbmeta.get(path, {'language': tmdbmeta._language()})
+    data = _tmdb(path, {'language': tmdbmeta._language()})
     if not isinstance(data, dict):
         if tmdbmeta.failed():
             raise Unavailable('TMDB')
