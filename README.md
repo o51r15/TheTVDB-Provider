@@ -36,7 +36,7 @@ When TheTVDB is down or slow, Plex gets a 503 and asks again later. It never get
 
 ## Quick start
 
-The short version, with a single file to copy and the settings worth having from the start, is on the wiki's [Quick Start](https://github.com/o51r15/TheTVDB-Provider/wiki/Quick-Start).
+The short version, with a single file to copy and the settings worth having from the start, is on the wiki's [Quick Start](https://github.com/o51r15/TheTVDB-Provider/wiki/Quick-Start). For the Windows exe there's [Quick Start on Windows](https://github.com/o51r15/TheTVDB-Provider/wiki/Quick-Start-Windows).
 
 ```bash
 mkdir -p ~/tvdb-provider && cd ~/tvdb-provider

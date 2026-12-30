@@ -10,6 +10,8 @@ Python exes.
 
 ## Running it
 
+The same steps with more hand-holding are on the wiki's [Quick Start on Windows](https://github.com/o51r15/TheTVDB-Provider/wiki/Quick-Start-Windows).
+
 1. Download the exe from the
    [latest release](https://github.com/o51r15/TheTVDB-Provider/releases/latest)
    and put it in a folder of its own. It can keep its versioned name.
