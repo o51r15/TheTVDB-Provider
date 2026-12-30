@@ -4354,6 +4354,28 @@ class TmdbFallbackTest(unittest.TestCase):
         self.assertEqual(got.status_code, 200)
         self.assertEqual(got.get_json()['MediaContainer']['Metadata'], [])
 
+    def test_countries_are_names_the_way_thetvdbs_are(self):
+        # Seen on the test container (2026-12-30): Breaking Bad from TMDB
+        # tagged "US", where TheTVDB's items say "United States"; TMDB's
+        # movies "United States of America". One country, three entries
+        # in the library's filter.
+        movie = self.tmdbmeta.movie_to_item(self.MATRIX, self.MID)
+        self.assertEqual(movie['Country'], [{'tag': 'United States'}])
+        made = [{'iso_3166_1': 'GB', 'name': 'United Kingdom'},
+                {'iso_3166_1': 'US', 'name': 'United States of America'}]
+        show = self.tmdbmeta.show_to_item(
+            dict(self.BB, production_countries=made), self.ID)
+        # Made in both, a US show: origin_country says which.
+        self.assertEqual(show['Country'], [{'tag': 'United States'}])
+        show = self.tmdbmeta.show_to_item(
+            dict(self.BB, production_countries=made, origin_country=[]),
+            self.ID)
+        self.assertEqual(show['Country'], [{'tag': 'United Kingdom'},
+                                           {'tag': 'United States'}])
+        # With only a code to go on, no tag: never the code.
+        self.assertNotIn('Country',
+                         self.tmdbmeta.show_to_item(self.BB, self.ID))
+
     def test_tmdb_down_is_asked_once_not_by_every_call(self):
         # Each item asks TMDB several times for its extras (rating,
         # tagline, cast, reviews). With TMDB unreachable every one of

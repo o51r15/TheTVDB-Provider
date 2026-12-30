@@ -354,6 +354,29 @@ def _tags(rows, field='name'):
             if isinstance(r, dict) and r.get(field)]
 
 
+def _countries(production, origin=None):
+    """Plex Country tags, by name, from TMDB's production_countries.
+
+    A show also has origin_country, as codes ("US"): those say which of
+    the production countries count (Game of Thrones is made in the US and
+    the UK, and is a US show), but a code is never sent as a tag. Up to
+    1.4.5 it was, so a library held "US" from TMDB next to "United
+    States" from TheTVDB, and "United States of America" from TMDB's
+    movies: one country, three entries in the filter.
+    """
+    rows = [r for r in production or []
+            if isinstance(r, dict) and r.get('name')]
+    wanted = {c for c in origin or [] if isinstance(c, str)}
+    if wanted:
+        rows = [r for r in rows if r.get('iso_3166_1') in wanted] or rows
+    out = []
+    for row in rows:
+        tag = {'tag': mapping.country_tag(row['name'])}
+        if tag['tag'] and tag not in out:
+            out.append(tag)
+    return out
+
+
 def _art(item, poster=None, backdrop=None):
     poster, backdrop = _image(poster), _image(backdrop)
     if poster:
@@ -434,7 +457,8 @@ def movie_to_item(record, identifier):
     if companies:
         item['studio'] = companies[0]['tag']
     for field, rows in (('Genre', _tags(record.get('genres'))),
-                        ('Country', _tags(record.get('production_countries')))):
+                        ('Country',
+                         _countries(record.get('production_countries')))):
         if rows:
             item[field] = rows
     collection = record.get('belongs_to_collection')
@@ -482,8 +506,8 @@ def show_to_item(record, identifier, with_seasons=False):
         item['studio'] = networks[0]['tag']
     if _tags(record.get('genres')):
         item['Genre'] = _tags(record.get('genres'))
-    countries = [{'tag': c} for c in record.get('origin_country') or []
-                 if isinstance(c, str) and c]
+    countries = _countries(record.get('production_countries'),
+                           record.get('origin_country'))
     if countries:
         item['Country'] = countries
     guids = _guids(tmdb_id, record.get('external_ids'))
