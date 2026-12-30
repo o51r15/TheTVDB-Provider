@@ -213,7 +213,11 @@ def playable_orders(series_id, extended):
             # TheTVDB didn't answer for this order, which isn't the same
             # as the order being empty. It stays listed: dropped, a show
             # set to it answered "no seasons" for one timeout, and Plex
-            # takes that as final.
+            # takes that as final. And the show itself is still whole, so
+            # this doesn't count against it (tvdb.forgive): a show isn't
+            # refused because one of its other orders won't load. Asked
+            # for in that order, its seasons answer 503 on their own.
+            tvdb.forgive(before)
             out.append((slug, label))
             continue
         if not rows:
@@ -418,7 +422,12 @@ def show_country(record):
     code = mapping.text_of((record or {}).get('originalCountry')).lower()
     if not code:
         return ''
-    return mapping.country_tag(tvdb.country_names().get(code, ''))
+    # A tag the item can go without: TheTVDB's list of country names not
+    # loading isn't a reason to refuse the show (tvdb.forgive).
+    before = tvdb.failures()
+    names = tvdb.country_names()
+    tvdb.forgive(before)
+    return mapping.country_tag(names.get(code, ''))
 
 
 def series_to_show(series, identifier, extended=None, translations=None,

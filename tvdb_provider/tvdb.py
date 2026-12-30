@@ -83,6 +83,14 @@ def clear_failed():
     _local.failures = 0
 
 
+def forgive(count):
+    """Set the count back to `count` (what failures() said before): for a
+    call an item can go without, such as the names of countries or one
+    order's episode list while the orders are being listed. Its failing
+    shouldn't cost the whole item a 503."""
+    _local.failures = count
+
+
 def _failure():
     _local.failures = failures() + 1
 

@@ -3904,6 +3904,32 @@ class UpstreamFailureTest(unittest.TestCase):
             [slug for slug, _ in self.series.playable_orders('1', extended)],
             ['official'])
 
+    def test_a_show_is_not_refused_for_what_it_can_go_without(self):
+        # One of its other orders not loading, or TheTVDB's list of
+        # country names: the show is whole without them, so it is sent.
+        extended = dict(self.SERIES, originalCountry='usa', seasons=[
+            {'id': 11, 'number': 1, 'type': self.OFFICIAL},
+            {'id': 12, 'number': 1, 'type': self.DVD}])
+        dvd = ('series/1/episodes/dvd', 0)
+        self.fresh(**{'series/1/extended': extended,
+                      'countries': self.timeout})
+        self.routes[dvd] = self.timeout
+        got = self.get('show-1')
+        self.assertEqual(got.status_code, 200)
+        show = got.get_json()['MediaContainer']['Metadata'][0]
+        self.assertEqual([t['id'] for t in show['SeasonType']],
+                         ['tvdbAiring', 'tvdbDvd'])
+        self.assertNotIn('Country', show)
+        # Asked for in the order that won't load, its seasons are a 503:
+        # never "this show has no seasons".
+        self.fresh()
+        for path in ('show-1/children?episodeOrder=tvdbDvd',
+                     'show-1?includeChildren=1&episodeOrder=tvdbDvd',
+                     'season-1-dvd-1/children'):
+            tvdb.cache_clear()
+            self.assertEqual(self.get(path).status_code, 503, path)
+        del self.routes[dvd]
+
     # -- matches ------------------------------------------------------
 
     def test_a_season_match_is_503_when_thetvdb_did_not_answer(self):
