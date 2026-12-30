@@ -8,7 +8,7 @@ A Plex metadata provider for TheTVDB, for shows in every TheTVDB episode order a
 
 ## Development
 
-The `:dev` image is the next release being tested: ratings from IMDb, Rotten Tomatoes and TMDB, taglines, theme songs, movie reviews, original titles, studio and country, and each episode's main cast. Most of it needs `PLEX_TOKEN` or `TMDB_API_KEY`. What's in it, the settings, how each part was tested and what Plex does with it are on [Development](https://github.com/o51r15/TheTVDB-Provider/wiki/Development). `:latest` stays on the last release.
+The `:dev` image is the next release being tested, built on every push. Right now it holds nothing that isn't in 1.4.9. What's in it at any time is on [Development](https://github.com/o51r15/TheTVDB-Provider/wiki/Development). `:latest` stays on the last release.
 
 ## Why
 
@@ -29,6 +29,10 @@ Firefly is a good test, because its orders differ:
 For movies, a second provider at `/tvdb/movies` does the same from TheTVDB's movie records.
 
 Each library gets its own language and rating country from its Plex settings. fanart.tv artwork can be added with a free key. Shows and movies carry their IMDb, TMDB and TheTVDB ids for Seerr, Kometa and the like. The full list is on the [wiki](https://github.com/o51r15/TheTVDB-Provider/wiki).
+
+TheTVDB has no ratings, taglines, theme songs or reviews, and Plex's own agents show all four. From 1.4.9 the provider gets them from Plex's metadata service with `PLEX_TOKEN` (IMDb, Rotten Tomatoes and TMDB ratings, theme songs) and from TMDB with `TMDB_API_KEY` (taglines, movie reviews, episode ratings, missing cast photos). See [Extras](https://github.com/o51r15/TheTVDB-Provider/wiki/Extras).
+
+When TheTVDB is down or slow, Plex gets a 503 and asks again later. It never gets an empty or half-filled answer, which it would keep.
 
 ## Quick start
 
@@ -77,17 +81,19 @@ Everything is an environment variable. The ones most people set:
 | `TVDB_API_KEY` | | Required. A v4 key from [TheTVDB](https://www.thetvdb.com/api-information) |
 | `TVDB_PIN` | | Your subscriber PIN, needed with a user-supported key |
 | `FANART_API_KEY` | | Adds fanart.tv's posters, backgrounds, logos and season art. Free at [fanart.tv](https://fanart.tv/) |
-| `TMDB_API_KEY` | | TMDB as a Fix Match source. Free at [TMDB](https://www.themoviedb.org/settings/api) |
-| `PLEX_TOKEN` | | Plex's own metadata as a Fix Match source. Your account's token, so keep the port on your LAN |
+| `TMDB_API_KEY` | | TMDB as a Fix Match source, and for taglines, reviews and episode ratings. Free at [TMDB](https://www.themoviedb.org/settings/api) |
+| `PLEX_TOKEN` | | Plex's own metadata as a Fix Match source, and for ratings and theme songs. Your account's token, so keep the port on your LAN |
 | `TVDB_FALLBACK` | `tmdb,plex` | Fix Match sources in order: `plex,tmdb`, `tmdb`, `plex` or `off` |
 | `TVDB_MOVIES` | `true` | Serve movies at `/tvdb/movies` |
 | `TVDB_CACHE_FILE` | | Keep the cache in a file, such as `/data/cache.db`, so a restart doesn't start cold |
 
 The rest are on [Configuration](https://github.com/o51r15/TheTVDB-Provider/wiki/Configuration).
 
-## Upgrading to 1.4.5
+## Upgrading to 1.4.9
 
-Seasons get their names and summaries from TheTVDB where it has them, and season 0 is called Specials. Plex only shows the names with Use season titles ticked in the library's Advanced settings; the summaries show either way. `TVDB_SEASON_TITLES=false` goes back to plain "Season 1" and no season summaries. Run Refresh Metadata on a library to see the change.
+Nothing has to change in your settings. Run Refresh Metadata on a library to get ratings, taglines, theme songs and reviews, if you have `PLEX_TOKEN` or `TMDB_API_KEY` set. A timeout at TheTVDB now gets Plex a 503 where it used to get an empty or partial answer, so you may see more 503s in the log during an outage and fewer items left unmatched after one. If you keep a cache file, it's cut down to `TVDB_CACHE_FILE_MAX_MB` the first time: the cap now means the size of the file.
+
+Coming from before 1.4.5: seasons get their names and summaries from TheTVDB, and Plex only shows the names with Use season titles ticked in the library's Advanced settings.
 
 Coming from before 1.4.0: add `/tvdb/movies` as a provider if you want movies. Shows now match automatically only when the result is sure, so a few that matched before may come up unmatched; Fix Match them. Age ratings come from the library's certification country only, so a show with no rating for that country now has none. Episodes get guest stars, directors and writers by default, which is one more call to TheTVDB per episode the first time; `TVDB_EPISODE_PEOPLE=false` saves those. Earlier releases are on [Upgrading](https://github.com/o51r15/TheTVDB-Provider/wiki/Upgrading).
 
