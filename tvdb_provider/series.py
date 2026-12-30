@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 import unicodedata
 from datetime import date
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, make_response, request
 
 from .config import config, truthy
 from . import enrich, fanart, locale, mapping, movies, plexmeta, tmdbmeta, tvdb
@@ -207,7 +207,15 @@ def playable_orders(series_id, extended):
         if slug == DEFAULT_ORDER:
             out.append((slug, label))
             continue
+        before = tvdb.failures()
         rows = tvdb.series_episodes(series_id, slug)
+        if rows is None and tvdb.failures() > before:
+            # TheTVDB didn't answer for this order, which isn't the same
+            # as the order being empty. It stays listed: dropped, a show
+            # set to it answered "no seasons" for one timeout, and Plex
+            # takes that as final.
+            out.append((slug, label))
+            continue
         if not rows:
             continue
         if config.full_orders_only:
@@ -1352,6 +1360,8 @@ def rank_by_title(rows, query, year):
 # Fix Match still lists every result.
 SCORE_SURE, SCORE_FLOOR = 100, 82
 SCORE_NO_YEAR, SCORE_YEARS_OFF, SCORE_GUESS = 75, 60, 50
+# Seconds a client is asked to wait after an upstream that didn't answer.
+RETRY_AFTER_FAILURE = 30
 
 
 def _row_year(row):
@@ -1508,11 +1518,40 @@ def make_tv_provider(name, identifier, title, media='tv'):
 
     @bp.before_request
     def log_request():
+        # Each request starts with no failed calls to its name (the
+        # threads are reused): see tvdb.failed.
+        tvdb.clear_failed()
         # At DEBUG: what Plex sent, including the order it asked for.
         log.debug('[%s] %s %s args=%s body=%s', name, request.method,
                   request.path, request.args.to_dict(),
                   request.get_json(silent=True) if request.method == 'POST'
                   else None)
+
+    @bp.after_request
+    def never_half_an_answer(resp):
+        """An item built while a TheTVDB call failed isn't sent as a 200.
+
+        Every route already answers 503 when the record itself can't be
+        loaded. But an item is many calls (its translations, its episode
+        list in each order, its country names), and with one of those
+        missing it used to go out complete-looking: an anime with its
+        Japanese title in an English library, an episode filed under its
+        aired number in a DVD-ordered show. Plex stores what it is given
+        until the next refresh. A 503 it asks again, and by then the
+        calls that worked are cached, so the second try is cheap.
+
+        Only for items TheTVDB serves: Plex's and TMDB's don't call it.
+        Matches decide for themselves (a sure match found is still a
+        match), and calls made on a worker pool for extras (episode
+        people, season names) never count.
+        """
+        if resp.status_code == 200 and request.method == 'GET' and \
+                '/library/metadata/' in request.path and tvdb.failed():
+            log.info('[%s] %s: TheTVDB did not answer every call; '
+                     'answering 503 rather than part of the item', name,
+                     request.path)
+            return make_response(unavailable())
+        return resp
 
     def choose(series_id, source=None, key_order=None):
         """-> (season type to serve, fallback allowed, order for keys).
@@ -1545,10 +1584,22 @@ def make_tv_provider(name, identifier, title, media='tv'):
     def not_found():
         # Never an empty 200. Plex treats an empty container as
         # authoritative and stops; an error it will retry.
-        if tvdb.busy_for():
-            # It refused to answer, which isn't the same as not having it.
+        if tvdb.busy_for() or tvdb.failed():
+            # It refused to answer, or didn't: neither is the same as
+            # not having it. Up to 1.4.5 a timeout answered 404 here,
+            # which a client may take as "this no longer exists".
             return unavailable()
         return jsonify({'error': 'not found'}), 404
+
+    def nothing(answer):
+        """`answer` (an empty container: no match, no seasons), unless
+        TheTVDB failed or is busy during this request. Then it isn't
+        known to be nothing, and Plex gets a 503 to ask again: an empty
+        200 it takes as final, which left seasons unmatched for good
+        after one timeout during a scan."""
+        if tvdb.busy_for() or tvdb.failed():
+            return unavailable()
+        return answer
 
     def unavailable():
         """503 when the upstream is unusable, rather than 'no results'.
@@ -1564,6 +1615,16 @@ def make_tv_provider(name, identifier, title, media='tv'):
                 'error': 'upstream busy',
                 'detail': 'TheTVDB asked to slow down; try again',
             }), busy)
+        if tvdb.failed():
+            return come_back(jsonify({
+                'error': 'upstream unavailable',
+                'detail': 'TheTVDB did not answer; try again',
+            }), RETRY_AFTER_FAILURE)
+        if tvdb.last_login_failure['kind'] == 'unreachable':
+            return come_back(jsonify({
+                'error': 'upstream unavailable',
+                'detail': 'TheTVDB could not be reached; try again',
+            }), RETRY_AFTER_FAILURE)
         return jsonify({
             'error': 'upstream unavailable',
             'detail': 'could not authenticate to TheTVDB; check '
@@ -1856,8 +1917,11 @@ def make_tv_provider(name, identifier, title, media='tv'):
                     series_id = series_from_remote(parsed[1])
         if not series_id:
             series_id = series_from_title(hints)
+        # "No match" below only when TheTVDB answered and has none. When
+        # it didn't answer (a timeout during a scan) an empty container
+        # left the season unmatched for good; see nothing().
         if not series_id:
-            return box([])
+            return nothing(box([]))
 
         try:
             season_no = int(mapping.hint(hints, ('index', 'season',
@@ -1867,14 +1931,14 @@ def make_tv_provider(name, identifier, title, media='tv'):
 
         base = tvdb.series(series_id)
         if not base:
-            return box([])
+            return nothing(box([]))
 
         wanted, fallback, korder = choose(series_id, hints)
         if wanted is None:
-            return box([])
+            return nothing(box([]))
         episodes = ordered_episodes(series_id, wanted, fallback)
         if episodes is None:
-            return box([])
+            return nothing(box([]))
 
         in_season = [e for e in episodes
                      if episode_numbers(e, wanted)[0] == season_no]
@@ -1906,7 +1970,7 @@ def make_tv_provider(name, identifier, title, media='tv'):
             return box([])
         ep = tvdb.episode(episode_id)
         if not ep:
-            return box([])
+            return nothing(box([]))
         item = episode_to_item(ep, identifier, order, key_order=order)
         item['score'] = 100
         return box([item])
@@ -2022,11 +2086,18 @@ def make_tv_provider(name, identifier, title, media='tv'):
         # Seasons and episodes of a show matched through Plex come from
         # Plex, which needs nothing from TheTVDB.
         if mtype in (SEASON, EPISODE):
+            # No match from either only when it answered: a call that
+            # failed is a 503, or the season stays unmatched for good.
             from_plex = plexmeta.season_or_episode(hints, identifier)
             if from_plex is not None:
+                if not from_plex and plexmeta.failed():
+                    return jsonify({'error': 'Plex metadata unavailable'}), 503
                 return box(from_plex)
             from_tmdb = tmdbmeta.season_or_episode(hints, identifier)
             if from_tmdb is not None:
+                if not from_tmdb and tmdbmeta.failed():
+                    return come_back(jsonify({'error': 'TMDB unavailable'}),
+                                     tmdbmeta.busy_for())
                 return box(from_tmdb)
         if mtype in (movies.MOVIE, SHOW):
             again = plex_rematch(hints)
@@ -2046,7 +2117,9 @@ def make_tv_provider(name, identifier, title, media='tv'):
                     manual), hints)
             else:
                 items = match_show(hints)
-            if not items and tvdb.busy_for():
+            if not items and (tvdb.busy_for() or tvdb.failed()):
+                # Nothing sure to offer, and TheTVDB didn't answer every
+                # search: that isn't "no match".
                 return unavailable()
             # Fix Match only, and only when TheTVDB has no sure match: a
             # title TheTVDB has is never offered from Plex or TMDB, so a
@@ -2108,7 +2181,7 @@ def make_tv_provider(name, identifier, title, media='tv'):
                 wanted, fallback, korder = choose(ident)
                 if wanted is None:
                     item['Children'] = children_block([])
-                    return box([item])
+                    return nothing(box([item]))
                 episodes = ordered_episodes(ident, wanted, fallback)
                 if episodes is None:
                     return not_found()
@@ -2210,7 +2283,7 @@ def make_tv_provider(name, identifier, title, media='tv'):
                 return not_found()
             wanted, fallback, korder = choose(ident)
             if wanted is None:
-                return box([], total=0)
+                return nothing(box([], total=0))
             episodes = ordered_episodes(ident, wanted, fallback)
             if episodes is None:
                 return not_found()
@@ -2274,7 +2347,7 @@ def make_tv_provider(name, identifier, title, media='tv'):
             return not_found()
         wanted, fallback, korder = choose(ident)
         if wanted is None:
-            return box([], total=0)
+            return nothing(box([], total=0))
         episodes = ordered_episodes(ident, wanted, fallback)
         if episodes is None:
             return not_found()

@@ -3660,6 +3660,208 @@ class OutageTest(unittest.TestCase):
             'type': 2, 'title': 'Lost'}).status_code, 503)
 
 
+class UpstreamFailureTest(unittest.TestCase):
+    """TheTVDB not answering (a timeout, a 5xx) must never look like
+    TheTVDB having nothing. Plex takes "nothing" as final: an empty match
+    left a season unmatched for good, a short episode list cut a long
+    show off, and an item built without one of its calls was stored as
+    if complete. TheTVDB's answers are scripted here by path."""
+
+    SERIES = {'id': 1, 'name': 'Show', 'firstAired': '2020-01-01'}
+    OFFICIAL = {'id': 1, 'type': 'official', 'name': 'Aired Order'}
+    DVD = {'id': 2, 'type': 'dvd', 'name': 'DVD Order'}
+    EPISODES = 'series/1/episodes/official'
+    MATCHES = '/tvdb/library/metadata/matches'
+    PARENT = 'tv.plex.agents.custom.tvdb://show/show-1'
+
+    def setUp(self):
+        import requests
+        from tvdb_provider import app as app_mod, series
+        self.series = series
+        self.timeout = requests.ConnectTimeout('timed out')
+        self.asked = []
+        self.routes = {
+            'series/1': self.SERIES,
+            'series/1/extended': dict(self.SERIES, seasons=[
+                {'id': 11, 'number': 1, 'type': self.OFFICIAL}]),
+            (self.EPISODES, 0): {'episodes': [
+                {'id': 100 + n, 'seriesId': 1, 'seasonNumber': 1,
+                 'number': n, 'name': 'E%d' % n} for n in (1, 2, 3)]},
+            'search': [{'tvdb_id': '1', 'name': 'Show', 'year': '2020'}],
+        }
+        test = self
+
+        class Resp(object):
+            def __init__(self, code, data=None):
+                self.status_code, self.headers, self.data = code, {}, data
+
+            def json(self):
+                return {'data': self.data}
+
+        class Session(object):
+            def get(self, url, params=None, **k):
+                path = url.split('/v4/', 1)[1]
+                test.asked.append(path)
+                page = (params or {}).get('page')
+                answer = test.routes.get(
+                    (path, page), test.routes.get(path, 404))
+                if isinstance(answer, Exception):
+                    raise answer
+                if isinstance(answer, int):
+                    return Resp(answer)
+                return Resp(200, answer)
+
+        session = Session()
+        for p in (
+                mock.patch.object(tvdb, '_session', lambda: session),
+                mock.patch.object(tvdb, 'login', lambda *a, **k: 't'),
+                mock.patch.object(tvdb.time, 'sleep', lambda s: None),
+                mock.patch.multiple(
+                    series.config, retries=1, season_titles=False,
+                    episode_people=False, theme_music=False, plex_token='',
+                    tmdb_key='', metamirror=False, fanart_api_key='',
+                    full_orders_only=False,
+                    api_base='https://api4.thetvdb.com/v4')):
+            p.start()
+            self.addCleanup(p.stop)
+        tvdb.cache_clear()
+        tvdb.clear_failed()
+        self.addCleanup(tvdb.cache_clear)
+        self.addCleanup(tvdb.clear_failed)
+        self.client = app_mod.create_app().test_client()
+
+    def fresh(self, **routes):
+        """Nothing cached, and these answers changed."""
+        tvdb.cache_clear()
+        tvdb.clear_failed()
+        self.routes.update(routes)
+
+    def get(self, key, **headers):
+        return self.client.get('/tvdb/library/metadata/' + key,
+                               headers=headers)
+
+    def match(self, **hints):
+        got = self.client.post(self.MATCHES, json=hints)
+        found = (got.get_json() or {}).get('MediaContainer', {}).get(
+            'Metadata')
+        return got.status_code, found
+
+    # -- the client ---------------------------------------------------
+
+    def test_a_later_page_failing_is_no_list_at_all(self):
+        # Seen in the code, not in the wild: a show past 500 episodes
+        # whose second page timed out was answered with the first 500.
+        rows = [{'id': n} for n in range(500)]
+        self.fresh()
+        self.routes[(self.EPISODES, 0)] = {'episodes': rows}
+        self.routes[(self.EPISODES, 1)] = self.timeout
+        self.assertIsNone(tvdb.series_episodes('1', 'official'))
+        self.assertTrue(tvdb.failed())
+        # The same list once TheTVDB ends it the way it does: an empty
+        # page (what it answers past the end, checked 2026-12-30).
+        tvdb.clear_failed()
+        self.routes[(self.EPISODES, 1)] = {'episodes': []}
+        self.assertEqual(len(tvdb.series_episodes('1', 'official')), 500)
+        self.assertFalse(tvdb.failed())
+
+    def test_missing_is_not_a_failure(self):
+        self.assertIsNone(tvdb.get_json('series/9'))
+        self.assertFalse(tvdb.failed())
+        self.fresh(**{'series/9': 502})
+        self.assertIsNone(tvdb.get_json('series/9'))
+        self.assertTrue(tvdb.failed())
+
+    def test_an_order_that_did_not_answer_stays_listed(self):
+        extended = dict(self.SERIES, seasons=[
+            {'id': 11, 'number': 1, 'type': self.OFFICIAL},
+            {'id': 12, 'number': 1, 'type': self.DVD}])
+        dvd = ('series/1/episodes/dvd', 0)
+        self.fresh()
+        self.routes[dvd] = self.timeout
+        self.assertEqual(
+            [slug for slug, _ in self.series.playable_orders('1', extended)],
+            ['official', 'dvd'])
+        # An order TheTVDB answers with no episodes still isn't listed.
+        self.fresh()
+        self.routes[dvd] = {'episodes': []}
+        self.assertEqual(
+            [slug for slug, _ in self.series.playable_orders('1', extended)],
+            ['official'])
+
+    # -- matches ------------------------------------------------------
+
+    def test_a_season_match_is_503_when_thetvdb_did_not_answer(self):
+        hints = dict(type=3, index=1, includeChildren=1,
+                     parentGuid=self.PARENT)
+        status, found = self.match(**hints)
+        self.assertEqual((status, len(found)), (200, 1))
+        for broken in ('series/1', (self.EPISODES, 0)):
+            self.fresh()
+            works = self.routes[broken]
+            self.routes[broken] = self.timeout
+            got = self.client.post(self.MATCHES, json=hints)
+            self.assertEqual(got.status_code, 503, broken)
+            self.assertEqual(got.headers.get('Retry-After'), '30')
+            self.routes[broken] = works
+        # TheTVDB answering that it has no such show is still "no match".
+        self.fresh(**{'series/1': 404, 'series/1/extended': 404})
+        self.assertEqual(self.match(**hints), (200, []))
+
+    def test_a_show_match_is_503_when_the_search_failed(self):
+        self.fresh(search=self.timeout)
+        self.assertEqual(self.match(type=2, title='Show')[0], 503)
+        self.fresh(search=[])
+        self.assertEqual(self.match(type=2, title='Show'), (200, []))
+
+    def test_a_sure_match_is_still_a_match(self):
+        # One call failing on the way doesn't throw away a found match.
+        self.fresh(**{'series/1/extended': self.timeout})
+        status, found = self.match(type=2, title='Show', year=2020)
+        self.assertEqual(status, 200)
+        self.assertEqual([(m['ratingKey'], m['score']) for m in found],
+                         [('show-1', 100)])
+
+    # -- items --------------------------------------------------------
+
+    def test_an_item_is_503_not_404_when_thetvdb_did_not_answer(self):
+        self.assertEqual(self.get('show-1').status_code, 200)
+        self.fresh(**{'series/1': self.timeout,
+                      'series/1/extended': self.timeout})
+        got = self.get('show-1')
+        self.assertEqual(got.status_code, 503)
+        self.assertEqual(got.headers.get('Retry-After'), '30')
+        # Gone is still gone, and the failure before doesn't follow the
+        # thread into the next request.
+        self.routes.update({'series/1': 404, 'series/1/extended': 404})
+        tvdb.cache_clear()
+        self.assertEqual(self.get('show-1').status_code, 404)
+
+    def test_an_item_missing_one_of_its_calls_is_not_sent(self):
+        # The base record answered, so the show used to go out without
+        # its artwork, cast, ids and orders; or in the wrong language.
+        self.fresh(**{'series/1/extended': self.timeout})
+        self.assertEqual(self.get('show-1').status_code, 503)
+        self.fresh(**{'series/1/extended': self.routes['series/1'],
+                      'series/1/translations/deu': self.timeout})
+        self.assertEqual(
+            self.get('show-1', **{'X-Plex-Language': 'de'}).status_code, 503)
+        # A language TheTVDB has no translation in is not a failure.
+        self.fresh(**{'series/1/translations/deu': 404})
+        self.assertEqual(
+            self.get('show-1', **{'X-Plex-Language': 'de'}).status_code, 200)
+
+    def test_seasons_and_episodes_are_503_when_the_list_failed(self):
+        keys = ('show-1/children', 'show-1/grandchildren',
+                'season-1-official-1', 'season-1-official-1/children')
+        for key in keys:
+            self.fresh()
+            self.assertEqual(self.get(key).status_code, 200, key)
+        self.routes[(self.EPISODES, 0)] = self.timeout
+        for key in keys:
+            self.fresh()
+            self.assertEqual(self.get(key).status_code, 503, key)
+
+
 class TmdbFallbackTest(unittest.TestCase):
     """TMDB as a Fix Match source next to Plex, in TVDB_FALLBACK's order.
     TMDB answers are scripted by path, shaped like TMDB's v3 API."""
@@ -3972,6 +4174,44 @@ class TmdbFallbackTest(unittest.TestCase):
         path, params, headers = self.calls[0]
         self.assertEqual(headers.get('Authorization'), 'Bearer eyJtest')
         self.assertNotIn('api_key', params)
+
+    def test_a_season_that_failed_is_not_left_out_of_the_episodes(self):
+        # One season's call timing out used to answer with the other
+        # seasons' episodes as if they were the whole show.
+        import requests
+        inner = self.tmdbmeta._session
+
+        class Flaky(object):
+            def get(self, url, **k):
+                if url.endswith('/season/1'):
+                    raise requests.ConnectTimeout('timed out')
+                return inner.get(url, **k)
+        path = '/tvdb/library/metadata/tmdbs-1396/grandchildren'
+        with mock.patch.object(self.tmdbmeta, '_session', Flaky()):
+            self.assertEqual(self.get(path)[0], 503)
+        self.tmdbmeta._cache.clear()
+        status, body = self.get(path)
+        self.assertEqual((status, body['MediaContainer']['totalSize']),
+                         (200, 3))
+
+    def test_a_season_match_is_503_when_tmdb_did_not_answer(self):
+        import requests
+
+        class Down(object):
+            def get(self, url, **k):
+                raise requests.ConnectTimeout('timed out')
+        url = '/tvdb/library/metadata/matches'
+        hints = {'type': 3, 'index': 1,
+                 'parentGuid': self.ID + '://show/tmdbs-1396'}
+        self.tmdbmeta._cache.clear()
+        with mock.patch.object(self.tmdbmeta, '_session', Down()):
+            self.assertEqual(self.client.post(url, json=hints).status_code,
+                             503)
+        # TMDB answering that the show has no such season is "no match".
+        self.tmdbmeta._cache.clear()
+        got = self.client.post(url, json=dict(hints, index=9))
+        self.assertEqual(got.status_code, 200)
+        self.assertEqual(got.get_json()['MediaContainer']['Metadata'], [])
 
     def test_a_v3_key_never_reaches_a_log_line(self):
         import logging
@@ -4793,6 +5033,22 @@ class PlexFallbackTest(unittest.TestCase):
                          [('plex-' + self.MOVIE_KEY, 100)])
         self.assertEqual(self.post(type=1, title='The Matrix', year=1999,
                                    guid=guid), [])
+
+    def test_a_season_match_is_503_when_plex_did_not_answer(self):
+        # Plex's service failing used to be an empty match, which left
+        # the season of a show matched through Plex unmatched for good.
+        self.answer_post = lambda body: self.Resp(500, {})
+        got = self.client.post('/tvdb/library/metadata/matches', json={
+            'type': 3, 'index': 1,
+            'parentGuid': '%s://show/plex-%s' % (self.ID, self.SHOW_KEY)})
+        self.assertEqual(got.status_code, 503)
+        # Plex answering with no such season is still "no match".
+        self.answer_post = lambda body: self.Resp(
+            200, {'MediaContainer': {'Metadata': []}})
+        self.assertEqual(self.post(
+            type=3, index=9,
+            parentGuid='%s://show/plex-%s' % (self.ID, self.SHOW_KEY)), [])
+
     def test_the_token_is_never_in_a_url_or_a_log_line(self):
         import logging
         import requests

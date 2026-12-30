@@ -664,6 +664,10 @@ def _answer(found, tail, identifier, start, size):
             for s in season_rows(show):
                 _, more = season_episodes(show, s['season_number'],
                                           identifier)
+                if more is None and failed():
+                    # Never the list minus one season, as if that were
+                    # the whole show: answer() turns this into a 503.
+                    return 404, None, 0
                 eps += more or []
             return 200, eps[start:start + size], len(eps)
         return 200, [show_to_item(show, identifier, with_seasons=include)], 1

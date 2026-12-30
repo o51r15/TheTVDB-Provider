@@ -27,6 +27,7 @@ The token is sent as a header and never appears in a URL or a log line.
 """
 import logging
 import re
+import threading
 
 import requests
 
@@ -54,6 +55,7 @@ MATCH_FIELDS = ('type', 'title', 'year', 'index', 'parentIndex', 'manual',
 
 _session = requests.Session()
 _warned = set()
+_local = threading.local()     # did this thread's last match() fail?
 
 
 def _note_status(status):
@@ -153,8 +155,16 @@ def get(path, args=None):
         return 502, None
 
 
+def failed():
+    """The last match() on this thread got no usable answer from Plex's
+    service (as opposed to an answer with nothing in it)."""
+    return getattr(_local, 'failed', False)
+
+
 def match(hints, identifier):
-    """Plex's match results for these hints, rewritten, or []."""
+    """Plex's match results for these hints, rewritten, or []. [] is
+    also the answer when Plex's service fails; failed() tells which."""
+    _local.failed = False
     if not searchable():
         return []
     body = {k: hints[k] for k in MATCH_FIELDS if hints.get(k) not in
@@ -176,14 +186,19 @@ def match(hints, identifier):
                              timeout=config.timeout)
     except requests.RequestException as err:
         log.warning('Plex metadata match failed: %s', err)
+        _local.failed = True
         return []
     if resp.status_code != 200:
         _note_status(resp.status_code)
         log.info('Plex metadata match answered %s', resp.status_code)
+        _local.failed = True
         return []
     try:
         data = resp.json()
     except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        _local.failed = True
         return []
     items = (data.get('MediaContainer') or {}).get('Metadata') or []
     return rewrite(items, identifier)

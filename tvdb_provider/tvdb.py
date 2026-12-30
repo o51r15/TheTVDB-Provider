@@ -54,6 +54,39 @@ def _session():
     return sess
 
 
+# ------------------------------------------------------- failed or missing
+
+def failed():
+    """Has a TheTVDB call on this thread failed since clear_failed()?
+
+    get_json answers None both when TheTVDB has nothing (a 404) and when
+    it gave no usable answer (a timeout, a 5xx, a refusal, no login). To
+    Plex those must not look alike: "nothing" is final, and an empty or
+    short answer after a failure left seasons unmatched and long shows
+    cut off. So a route that is about to answer "not found" or "no
+    match" asks this first and answers 503 instead, which Plex retries.
+
+    Per thread, cleared at the start of each request (series.py). Calls
+    made on a worker pool (episode people, season names) don't count:
+    those are extras a response goes without, by design.
+    """
+    return failures() > 0
+
+
+def failures():
+    """How many calls have failed on this thread since clear_failed(). To
+    tell whether one particular call failed, compare before and after."""
+    return getattr(_local, 'failures', 0)
+
+
+def clear_failed():
+    _local.failures = 0
+
+
+def _failure():
+    _local.failures = failures() + 1
+
+
 def cache_stats():
     stats = _cache.stats()
     stats.update({
@@ -271,6 +304,7 @@ def _fetch(path, params, key, keep=True):
     waited on itself for good."""
     token = login()
     if not token:
+        _failure()
         return None
 
     url = '%s/%s' % (config.api_base.rstrip('/'), path)
@@ -302,6 +336,7 @@ def _fetch(path, params, key, keep=True):
             # Still refused, or no new token to be had. That says nothing
             # about the record, so it is not remembered as missing.
             _cache.upstream_errors += 1
+            _failure()
             log.warning('%s -> HTTP 401: TheTVDB refused the token', path)
             return None
 
@@ -339,6 +374,7 @@ def _fetch(path, params, key, keep=True):
             # the record being missing: not remembered. It used to be,
             # and gone() then reported the record as deleted.
             _cache.upstream_errors += 1
+            _failure()
             log.warning('%s -> HTTP %s', path, resp.status_code)
             return None
 
@@ -351,6 +387,7 @@ def _fetch(path, params, key, keep=True):
             # error, where a list used to raise and answer Plex a 500.
             log.warning('%s -> a body that is not TheTVDB\'s', path)
             _cache.upstream_errors += 1
+            _failure()
             return None
 
         data = body.get('data')
@@ -364,6 +401,7 @@ def _fetch(path, params, key, keep=True):
     # Transport or 5xx failure: deliberately NOT cached as negative. A
     # blip should not make a series look absent for the next five minutes.
     log.warning('%s failed after %d attempts: %s', path, config.retries, last)
+    _failure()
     return None
 
 
@@ -390,10 +428,13 @@ def get_paged(path, params=None, max_pages=None, ttl=None):
         args['page'] = page
         data = get_json(path, args, ttl=ttl)
         if data is None:
-            # Distinguish 'nothing there' from 'the first page failed':
-            # returning a partial list as complete would make Plex believe
-            # a series has fewer episodes than it does.
-            return out if page else None
+            # Never a short list as if it were the whole one: Plex would
+            # believe the series has fewer episodes than it does. Up to
+            # 1.4.5 that only held for the first page; a later page that
+            # failed (a show past 500 episodes) answered with what came
+            # before it. TheTVDB ends a list with an empty page, never
+            # with nothing, so no data on any page is no answer.
+            return None
         rows = _episode_rows(data)
         if not rows:
             break
