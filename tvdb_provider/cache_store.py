@@ -179,8 +179,13 @@ class Store(object):
     def _key(key):
         return json.dumps(key, separators=(',', ':'))
 
-    def get(self, ns, key, ttl):
-        """-> (stored_at, value or NEGATIVE), or None if absent/expired."""
+    def get(self, ns, key, ttl, negative_ttl=None):
+        """-> (stored_at, value or NEGATIVE), or None if absent/expired.
+
+        A negative entry expires on negative_ttl when one is given, not
+        on the caller's (positive) ttl: the file must not resurrect a
+        known-missing entry the memory layer has already let expire.
+        """
         if not self.enabled:
             return None
         with self._lock:
@@ -196,7 +201,10 @@ class Store(object):
         if row is None:
             return None
         stored_at, negative, value = row
-        if time.time() - stored_at > ttl:
+        limit = ttl
+        if negative and negative_ttl is not None:
+            limit = negative_ttl
+        if time.time() - stored_at > limit:
             return None
         if negative:
             self.disk_hits += 1

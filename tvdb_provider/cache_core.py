@@ -22,8 +22,16 @@ NEGATIVE = object()      # cached knowledge that upstream has nothing
 
 
 class Cache(object):
-    def __init__(self, max_entries=2000, store=None, namespace='tvdb'):
+    def __init__(self, max_entries=2000, store=None, namespace='tvdb',
+                 negative_ttl=None):
         self.max_entries = max_entries
+        # How long a NEGATIVE entry lives, whatever TTL the caller asks
+        # for. Callers pass the positive TTL for their tier (an hour, a
+        # day for episode lists, a week for reference data), so without
+        # this a 404 was remembered for that long too and
+        # TVDB_NEGATIVE_CACHE_TTL changed nothing. None keeps the
+        # caller's TTL for negatives as well.
+        self.negative_ttl = negative_ttl
         # Optional cache_store.Store behind this one (TVDB_CACHE_FILE).
         # Memory stays in front; the file only answers a memory miss.
         self.store = store
@@ -48,7 +56,10 @@ class Cache(object):
             entry = self._data.get(key)
             if entry is not None:
                 stored_at, value = entry
-                if time.time() - stored_at > ttl:
+                limit = ttl
+                if value is NEGATIVE and self.negative_ttl is not None:
+                    limit = self.negative_ttl
+                if time.time() - stored_at > limit:
                     self._drop(key)
                     entry = None
         if entry is None:
@@ -69,7 +80,8 @@ class Cache(object):
         it was first stored, so its TTL runs on from there; or None."""
         if self.store is None or not self.store.enabled:
             return None
-        found = self.store.get(self.namespace, key, ttl)
+        found = self.store.get(self.namespace, key, ttl,
+                               negative_ttl=self.negative_ttl)
         if found is None:
             return None
         with self._lock:

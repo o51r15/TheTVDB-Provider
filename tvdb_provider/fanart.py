@@ -56,7 +56,8 @@ USER_AGENT = 'tvdb-provider/%s (+https://github.com/o51r15/TheTVDB-Provider)'
 
 _session = requests.Session()
 _cache = Cache(max_entries=config.cache_max_entries,
-               store=cache_store.shared(config), namespace='fanart')
+               store=cache_store.shared(config), namespace='fanart',
+               negative_ttl=config.negative_cache_ttl)
 _down_until = [0.0]
 _down_lock = threading.Lock()
 # TheTVDB three-letter codes back to the two-letter ones fanart.tv uses.

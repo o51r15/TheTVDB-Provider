@@ -1194,6 +1194,30 @@ class CacheTest(unittest.TestCase):
         self.assertIs(self.cache.get(('nope', ()), ttl=60),
                       cache_core.NEGATIVE)
 
+    def test_negative_entry_expires_on_the_negative_ttl(self):
+        # Callers ask with their tier's positive TTL (a day for episode
+        # lists), so a 404 used to be remembered for a day and
+        # TVDB_NEGATIVE_CACHE_TTL changed nothing: a show added upstream
+        # after one failed lookup stayed missing until the tier ran out.
+        cache = cache_core.Cache(max_entries=5, negative_ttl=300)
+        cache.put(('gone', ()), cache_core.NEGATIVE)
+        self.assertIs(cache.get(('gone', ()), ttl=86400),
+                      cache_core.NEGATIVE)
+        cache._data[('gone', ())] = (time.time() - 600,
+                                     cache_core.NEGATIVE)
+        self.assertIs(cache.get(('gone', ()), ttl=86400),
+                      cache_core.MISSING)
+        # The negative TTL must not shorten a positive entry.
+        cache.put(('here', ()), {'v': 1})
+        cache._data[('here', ())] = (time.time() - 600, {'v': 1})
+        self.assertEqual(cache.get(('here', ()), ttl=86400), {'v': 1})
+
+    def test_module_caches_use_the_negative_ttl(self):
+        from tvdb_provider import enrich, fanart, tmdbmeta
+        for module in (tvdb, enrich, fanart, tmdbmeta):
+            self.assertEqual(module._cache.negative_ttl,
+                             tvdb.config.negative_cache_ttl, module)
+
     def test_counters_track_hits_and_misses(self):
         self.cache.put(('k', ()), 'v')
         self.cache.get(('k', ()), ttl=60)
@@ -3081,6 +3105,21 @@ class CacheFileTest(StoreTest.__base__):
         c = self.restart()
         self.assertIs(c.get(('series/1', ()), 60), cache_core.NEGATIVE)
         self.assertEqual(c.negative_hits, 1)
+
+    def test_known_missing_in_the_file_expires_on_the_negative_ttl(self):
+        # The file must not resurrect a known-missing entry the memory
+        # layer has let expire: after a restart it is read with the
+        # caller's day-long episode TTL, not the negative one.
+        s = self.store()
+        s.put('tvdb', ('series/1', ()), cache_core.NEGATIVE,
+              stored_at=time.time() - 600)
+        s.put('tvdb', ('series/2', ()), cache_core.NEGATIVE)
+        cache = cache_core.Cache(max_entries=50, store=s,
+                                 negative_ttl=300)
+        self.assertIs(cache.get(('series/1', ()), 86400),
+                      cache_core.MISSING)
+        self.assertIs(cache.get(('series/2', ()), 86400),
+                      cache_core.NEGATIVE)
 
     def test_clear_empties_the_file_too(self):
         s = self.store()

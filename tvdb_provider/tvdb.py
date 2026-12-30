@@ -39,7 +39,8 @@ log = logging.getLogger(__name__)
 
 _local = threading.local()
 _cache = Cache(max_entries=config.cache_max_entries,
-               store=cache_store.shared(config), namespace='tvdb')
+               store=cache_store.shared(config), namespace='tvdb',
+               negative_ttl=config.negative_cache_ttl)
 
 _token = {'value': None, 'at': 0.0}
 _token_lock = threading.Lock()
