@@ -1231,7 +1231,15 @@ def title_search(query, year=None, kind='series'):
         return isinstance(row, dict) and \
             any(is_named(wanted, n) for n in row_names(row))
 
+    failed_before = tvdb.failures()
+
     def find(text, at=None):
+        if tvdb.failures() > failed_before:
+            # TheTVDB didn't answer a search. The other years and
+            # spellings would each wait out their retries too (one show
+            # match took 28 s and 12 calls to a TheTVDB that was down),
+            # and the match is answered 503 whatever they find.
+            return []
         rows = tvdb.search(text, year=at, kind=kind) if at else \
             tvdb.search(text, kind=kind)
         return [r for r in rows if isinstance(r, dict)]
@@ -1852,9 +1860,10 @@ def make_tv_provider(name, identifier, title, media='tv'):
                         own_name.append(found)
             return named, own_name
 
+        failed_before = tvdb.failures()
         results = tvdb.search(query, year=year)
         named, own_name = named_in(results)
-        if year and not named:
+        if year and not named and tvdb.failures() == failed_before:
             # TheTVDB's year filter is exact, and a fuzzy search for the
             # title still fills the page with other shows from that year.
             # A year off by one (a folder's year against TheTVDB's first

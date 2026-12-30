@@ -3813,6 +3813,28 @@ class UpstreamFailureTest(unittest.TestCase):
         self.fresh(search=[])
         self.assertEqual(self.match(type=2, title='Show'), (200, []))
 
+    def test_a_search_that_failed_is_not_tried_in_every_spelling(self):
+        # Seen against a TheTVDB that was down (2026-12-30): one show
+        # match went on to the years either side, no year, and the title
+        # without its article and last words, each waiting out its
+        # retries: 28 seconds and 12 calls for an answer that is 503
+        # whatever they find.
+        hints = dict(type=2, title='The Show Tonight', year=2020)
+        self.fresh(search=[])
+        self.asked.clear()
+        self.match(**hints)
+        self.assertGreater(self.asked.count('search'), 3)
+        self.fresh(search=self.timeout)
+        self.asked.clear()
+        self.assertEqual(self.match(**hints)[0], 503)
+        self.assertEqual(self.asked.count('search'), 1)
+        # And a season match that has to search for its show.
+        self.asked.clear()
+        self.fresh()
+        self.assertEqual(self.match(type=3, index=1, parentTitle='Show',
+                                    parentYear=2020)[0], 503)
+        self.assertEqual(self.asked.count('search'), 1)
+
     def test_a_sure_match_is_still_a_match(self):
         # One call failing on the way doesn't throw away a found match.
         self.fresh(**{'series/1/extended': self.timeout})
