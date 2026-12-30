@@ -2943,6 +2943,7 @@ class StoreTest(unittest.TestCase):
         for n in range(40):                 # ~12 KB each compressed
             s.put('tvdb', ('k', n), self.noise(n),
                   stored_at=1000000000 + n)
+        s.settle()      # the cutting down is on a thread of its own
         stored = s._stored_bytes()
         self.assertLessEqual(stored, 200000)
         self.assertIsNotNone(s.get('tvdb', ('k', 39), 10 ** 10))
@@ -2950,6 +2951,99 @@ class StoreTest(unittest.TestCase):
         s._conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         # The file itself stays near the cap, not at its peak (~480 KB).
         self.assertLess(os.path.getsize(self.path), 330000)
+
+    def test_the_cap_is_on_the_file(self):
+        # The cap used to be on the sum of the entries, which a file
+        # needs about a fifth more than: 500 MB allowed, 685 MB on disk
+        # (the Optiplex's test container, 2026-12-30).
+        cap = 400000
+        s = self.store(max_bytes=cap)
+        for n in range(80):                 # ~12 KB each compressed
+            s.put('tvdb', ('k', n), self.noise(n),
+                  stored_at=1000000000 + n)
+        s.settle()
+        with s._lock:
+            s._trim()
+        self.assertLessEqual(os.path.getsize(self.path), cap)
+        self.assertLess(os.path.getsize(self.path + '-wal'), 50000)
+        self.assertEqual(
+            s._conn.execute('PRAGMA freelist_count').fetchone()[0], 0)
+        self.assertIsNotNone(s.get('tvdb', ('k', 79), 10 ** 10))
+        self.assertIsNone(s.get('tvdb', ('k', 0), 10 ** 10))
+        # Not cut to nothing either: most of what fits is still there.
+        self.assertGreater(s.rows(), 15)
+
+    def test_free_pages_go_back_to_the_disk(self):
+        # "PRAGMA incremental_vacuum" frees one page per step. It was
+        # executed and never read on, so one page went back and the rest
+        # stayed in the file for good.
+        s = self.store()
+        for n in range(40):
+            s.put('tvdb', ('k', n), self.noise(n))
+        s.clear('tvdb')
+        self.assertEqual(
+            s._conn.execute('PRAGMA freelist_count').fetchone()[0], 0)
+        s._conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        self.assertLess(os.path.getsize(self.path), 60000)
+
+    def test_a_file_already_over_its_cap_is_cut_down_at_startup(self):
+        s = self.store(max_bytes=10 * 1024 * 1024)
+        for n in range(60):
+            s.put('tvdb', ('k', n), self.noise(n),
+                  stored_at=time.time() - 60 + n)
+        s.close()
+        self.assertGreater(os.path.getsize(self.path), 600000)
+        again = self.store(max_bytes=300000)
+        self.assertTrue(again.enabled)
+        again.settle()
+        self.assertLessEqual(os.path.getsize(self.path), 300000)
+        self.assertIsNotNone(again.get('tvdb', ('k', 59), 10 ** 10))
+
+    def test_nothing_waits_for_the_file_to_be_cut_down(self):
+        # Cutting a 650 MB file down took 9 to 23 seconds on an SSD.
+        # Startup used to wait for that (gunicorn restarts a worker that
+        # takes over 30 to come up), and so did the request whose write
+        # set it off. It is on a thread of its own now, a few entries at
+        # a time, with reads and writes answered in between.
+        s = self.store(max_bytes=10 * 1024 * 1024)
+        for n in range(60):
+            s.put('tvdb', ('k', n), self.noise(n),
+                  stored_at=time.time() - 60 + n)
+        s.close()
+        with mock.patch.object(self.mod, 'TRIM_BATCH', 1), \
+                mock.patch.object(self.mod, 'TRIM_PAUSE', 0.05):
+            began = time.time()
+            again = self.store(max_bytes=300000)    # 40 rounds: 2 seconds
+            self.assertLess(time.time() - began, 1)
+            self.assertTrue(again._trimmer.is_alive())
+            self.assertEqual(again.get('tvdb', ('k', 59), 10 ** 10)[1],
+                             self.noise(59))
+            again.put('tvdb', ('new',), 'written meanwhile')
+            self.assertLess(time.time() - began, 1.5)
+            again.settle()
+        self.assertFalse(again._trimmer.is_alive())
+        self.assertLessEqual(os.path.getsize(self.path), 300000)
+        self.assertEqual(again.get('tvdb', ('new',), 60)[1],
+                         'written meanwhile')
+
+    def test_closing_while_it_is_being_cut_down_is_safe(self):
+        s = self.store(max_bytes=10 * 1024 * 1024)
+        for n in range(60):
+            s.put('tvdb', ('k', n), self.noise(n),
+                  stored_at=time.time() - 60 + n)
+        s.close()
+        with mock.patch.object(self.mod, 'TRIM_BATCH', 1), \
+                mock.patch.object(self.mod, 'TRIM_PAUSE', 0.05):
+            again = self.store(max_bytes=300000)
+            again.close()
+            again.settle()
+        self.assertFalse(again._trimmer.is_alive())
+        self.assertIsNone(again.error)
+        # What was done stayed done, and the file is still a good one.
+        third = self.store(max_bytes=10 * 1024 * 1024)
+        self.assertTrue(third.enabled)
+        self.assertEqual(third.get('tvdb', ('k', 59), 10 ** 10)[1],
+                         self.noise(59))
 
     def test_entries_are_compressed(self):
         s = self.store()

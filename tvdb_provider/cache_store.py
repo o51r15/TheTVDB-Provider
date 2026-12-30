@@ -36,6 +36,9 @@ log = logging.getLogger(__name__)
 
 FORMAT_VERSION = '2'      # 1 stored plain JSON text
 TRIM_EVERY = 500          # writes between size checks, at most
+TRIM_BATCH = 5000         # entries dropped in one round when over the cap
+TRIM_PAGES = 10000        # free pages handed back in one round (40 MB)
+TRIM_PAUSE = 0.05         # seconds the lock is let go between rounds
 MB = 1024 * 1024
 
 _shared = {}
@@ -81,6 +84,9 @@ class Store(object):
         self._conn = None
         self._since_trim = 0
         self._bytes_since_trim = 0
+        self._trimmer = None        # the thread cutting the file down
+        self._cutting = False       # over the cap, not yet back under it
+        self._cut = [0, 0]          # size it was, entries dropped so far
         self._open()
 
     # ------------------------------------------------------------- open
@@ -240,7 +246,7 @@ class Store(object):
                 self._bytes_since_trim += len(blob or b'') + len(skey)
                 if (self._since_trim >= TRIM_EVERY or
                         self._bytes_since_trim >= self.max_bytes // 20):
-                    self._trim()
+                    self._trim_later()
             except Exception as exc:
                 self._fail('write failed: %s' % exc)
 
@@ -254,19 +260,66 @@ class Store(object):
                 else:
                     self._conn.execute('DELETE FROM entries WHERE ns=?',
                                        (ns,))
-                self._conn.execute('PRAGMA incremental_vacuum')
+                self._give_back()
             except Exception as exc:
                 self._fail('clear failed: %s' % exc)
 
     # ---------------------------------------------------- housekeeping
 
     def _cleanup(self):
-        """Startup: drop what no TTL could still use, then the cap."""
+        """Startup: drop what no TTL could still use. The cap is seen to
+        after that, off this thread (_trim_later)."""
         with self._lock:
             if self.max_age:
                 self._conn.execute('DELETE FROM entries WHERE stored_at < ?',
                                    (time.time() - self.max_age,))
-            self._trim()
+            self._trim_later()
+
+    def _trim_later(self):
+        """Bring the file under its cap, on a thread of its own. Caller
+        holds the lock.
+
+        Cutting a file down is seconds of work: a 650 MB one to 450 MB
+        took 9 to 23 on an SSD (2026-12-30). Done where it used to be,
+        that was the provider not starting until it finished (and
+        gunicorn restarts a worker that takes over 30 seconds to come
+        up), or a request waiting on the lock for all of it. So it goes
+        a few thousand entries at a time, with the lock let go between
+        rounds: requests are answered in between, and what a round did
+        stays done if the process stops part way.
+        """
+        self._since_trim = 0
+        self._bytes_since_trim = 0
+        if self._trimmer is not None and self._trimmer.is_alive():
+            return
+        # Free pages are normal (the next entries go into them); they are
+        # only worth a thread once there are a cap's twentieth of them.
+        if self._used_bytes() <= self.max_bytes and \
+                self._free_pages() * self._page_size() < self.max_bytes // 20:
+            return
+        self._trimmer = threading.Thread(
+            target=self._trim_rounds, name='tvdb-cache-trim', daemon=True)
+        self._trimmer.start()
+
+    def _trim_rounds(self):
+        """The cutting-down thread: a round, the lock let go, the next."""
+        while True:
+            with self._lock:
+                if not self.enabled:
+                    return
+                try:
+                    if not self._trim_round():
+                        return
+                except Exception as exc:
+                    self._fail('trim failed: %s' % exc)
+                    return
+            time.sleep(TRIM_PAUSE)
+
+    def settle(self, timeout=120):
+        """Wait until the file isn't being cut down any more."""
+        thread = self._trimmer
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
 
     def _stored_bytes(self):
         """Size of what's stored, about what the file needs. Caller holds
@@ -275,26 +328,87 @@ class Store(object):
             'SELECT COALESCE(SUM(LENGTH(value)), 0) + '
             'COALESCE(SUM(LENGTH(key)), 0) FROM entries').fetchone()[0]
 
+    def _used_bytes(self):
+        """What the entries take in the file: its pages in use (free pages
+        are handed back, so they don't count). Caller holds the lock."""
+        def one(pragma):
+            return self._conn.execute('PRAGMA ' + pragma).fetchone()[0]
+        return (one('page_count') - one('freelist_count')) * one('page_size')
+
+    def _give_back(self):
+        """Hand the file's free pages back to the disk. Caller holds the
+        lock. The pragma frees a page per step, so it has to be read to
+        the end: executed and left, it freed one page and the file stayed
+        at its peak (62 MB of free pages in a 685 MB file, seen
+        2026-12-30)."""
+        self._conn.execute('PRAGMA incremental_vacuum').fetchall()
+
+    def _free_pages(self):
+        return self._conn.execute('PRAGMA freelist_count').fetchone()[0]
+
+    def _page_size(self):
+        return self._conn.execute('PRAGMA page_size').fetchone()[0]
+
     def _trim(self):
-        """Oldest first down to the size cap, then hand the freed space
-        back. Caller holds the lock."""
-        self._since_trim = 0
-        self._bytes_since_trim = 0
-        over = self._stored_bytes() - self.max_bytes
-        if over <= 0:
-            return
-        # Down to 90% of the cap, so it isn't trimming on every write.
-        over += self.max_bytes // 10
-        doomed, freed = [], 0
-        for rowid, size in self._conn.execute(
+        """Everything _trim_later does, here and now. Caller holds the
+        lock."""
+        while self._trim_round():
+            pass
+
+    def _trim_round(self):
+        """One step of bringing the file under its cap: drop a batch of
+        the oldest entries, or hand back a batch of free pages, or finish.
+        True while there is more to do. Caller holds the lock.
+
+        The cap is on the pages the file uses, not on the sum of what is
+        stored in them. Up to 1.4.5 it was the sum, and a file capped at
+        500 MB held 510 MB of entries in 620 MB of pages.
+        """
+        used = self._used_bytes()
+        if not self._cutting and used > self.max_bytes:
+            self._cutting, self._cut = True, [used, 0]
+        if self._cutting:
+            # Down to 90% of the cap, so it isn't cutting on every check.
+            over = used - (self.max_bytes - self.max_bytes // 10)
+            # An entry's size is less than the pages it takes, so a round
+            # can fall short; the next one measures again.
+            doomed, freed = [], 0
+            rows = self._conn.execute(
                 'SELECT rowid, COALESCE(LENGTH(value), 0) + LENGTH(key) '
-                'FROM entries ORDER BY stored_at').fetchall():
-            doomed.append((rowid,))
-            freed += size
-            if freed >= over:
-                break
-        self._conn.executemany('DELETE FROM entries WHERE rowid=?', doomed)
-        self._conn.execute('PRAGMA incremental_vacuum')
+                'FROM entries ORDER BY stored_at LIMIT ?',
+                (TRIM_BATCH if over > 0 else 0,))
+            for rowid, size in rows:
+                doomed.append((rowid,))
+                freed += size
+                if freed >= over:
+                    break
+            rows.close()
+            if doomed:
+                # One transaction a round. The connection commits every
+                # statement by itself otherwise: a commit per entry.
+                self._conn.execute('BEGIN')
+                self._conn.executemany('DELETE FROM entries WHERE rowid=?',
+                                       doomed)
+                self._conn.execute('COMMIT')
+                self._cut[1] += len(doomed)
+                return True
+            self._cutting = False
+        if self._free_pages():
+            # Handed back to the disk a batch at a time as well. The
+            # pragma frees a page per step, so it is read to the end.
+            self._conn.execute('PRAGMA incremental_vacuum(%d)'
+                               % TRIM_PAGES).fetchall()
+            return True
+        # The deletes are in the write-ahead log until it is folded in;
+        # left alone it stays the size of everything just dropped.
+        self._conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+        if self._cut[1]:
+            log.info('cache file was %d MB with a cap of %d MB: dropped '
+                     'the %d oldest entries, now %d MB',
+                     self._cut[0] // MB, self.max_bytes // MB, self._cut[1],
+                     self._used_bytes() // MB)
+            self._cut = [0, 0]
+        return False
 
     # ---------------------------------------------------------- report
 
