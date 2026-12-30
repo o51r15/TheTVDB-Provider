@@ -305,8 +305,13 @@ def _fetch(path, params, key, keep=True):
             log.warning('%s -> HTTP 401: TheTVDB refused the token', path)
             return None
 
-        if resp.status_code == 404:
-            # Remember the absence, briefly.
+        if resp.status_code in (400, 404):
+            # Remember the absence, briefly. 404 is what TheTVDB answers
+            # for a record, translation, season or episode it doesn't
+            # have; 400 for a request it can't read (an id that isn't a
+            # number, an empty search), which will be no better next time.
+            if resp.status_code == 400:
+                log.warning('%s -> HTTP 400', path)
             _cache.put(key, NEGATIVE)
             return None
 
@@ -330,14 +335,21 @@ def _fetch(path, params, key, keep=True):
             continue
 
         if resp.status_code != 200:
+            # A 403 or anything else unexpected is TheTVDB refusing, not
+            # the record being missing: not remembered. It used to be,
+            # and gone() then reported the record as deleted.
+            _cache.upstream_errors += 1
             log.warning('%s -> HTTP %s', path, resp.status_code)
-            _cache.put(key, NEGATIVE)
             return None
 
         try:
             body = resp.json()
         except ValueError:
-            log.warning('%s -> non-JSON body', path)
+            body = None
+        if not isinstance(body, dict):
+            # Not TheTVDB's answer (a proxy's page, a bare list): an
+            # error, where a list used to raise and answer Plex a 500.
+            log.warning('%s -> a body that is not TheTVDB\'s', path)
             _cache.upstream_errors += 1
             return None
 
@@ -427,8 +439,9 @@ def search_remote_id(remote_id):
 def gone(path, params=None):
     """Did TheTVDB answer 404 for this path, last time it was asked?
 
-    get_json answers None for every failure; only a 404 is remembered as
-    an absence, so this tells a deleted or merged record from an outage.
+    get_json answers None for every failure; only a 404 (or a 400, for a
+    request TheTVDB can't read) is remembered as an absence, so this
+    tells a deleted or merged record from an outage or a refusal.
     """
     key = (path.lstrip('/'), tuple(sorted((params or {}).items())))
     return _cache.get(key, config.cache_ttl) is NEGATIVE

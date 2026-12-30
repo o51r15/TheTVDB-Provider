@@ -3489,8 +3489,9 @@ class StaleTokenTest(unittest.TestCase):
                     code = 401
                 else:
                     code = 200
-                return Resp(code, {'data': {'id': 1}})
+                return Resp(code, test.body)
 
+        self.body = {'data': {'id': 1}}
         self.Resp = Resp
         self.login_answer = lambda n: Resp(
             200, {'data': {'token': 'tok%d' % n}})
@@ -3552,6 +3553,34 @@ class StaleTokenTest(unittest.TestCase):
         self.assertFalse(any(t.is_alive() for t in threads))
         self.assertEqual(out, [{'id': 1}] * 8)
         self.assertEqual(len(self.logins), 1)
+
+    def test_a_403_is_not_remembered_as_missing(self):
+        # Any refusal used to be cached like a 404, so gone() called the
+        # record deleted and a match was dropped with "TheTVDB lists it
+        # but answers 404".
+        self.answers = [403]
+        self.assertIsNone(self.call())
+        self.assertFalse(tvdb.gone('series/1'))
+        self.assertEqual(self.call(), {'id': 1})
+        self.assertEqual(len(self.gets), 2)
+
+    def test_a_404_and_a_400_are_remembered(self):
+        # What TheTVDB answers (checked 2026-12-30): 404 for a record,
+        # translation, episode or season it doesn't have; 400 for a
+        # request it can't read ("series/abc", an empty search). Both
+        # will be the same answer next time.
+        for code, path in ((404, 'series/9'), (400, 'series/abc')):
+            self.answers = [code]
+            before = len(self.gets)
+            self.assertIsNone(self.call(path))
+            self.assertTrue(tvdb.gone(path), code)
+            self.assertIsNone(self.call(path))
+            self.assertEqual(len(self.gets), before + 1, code)
+
+    def test_a_body_that_is_not_an_object_is_an_error_not_a_crash(self):
+        self.body = ['not', 'an', 'object']
+        self.assertIsNone(self.call())
+        self.assertFalse(tvdb.gone('series/1'))
 
     def test_an_aged_token_is_kept_when_the_new_login_fails(self):
         # Replaced after a week, but good for a month: TheTVDB's login
