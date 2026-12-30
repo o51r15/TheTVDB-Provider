@@ -1212,11 +1212,17 @@ class CacheTest(unittest.TestCase):
         cache._data[('here', ())] = (time.time() - 600, {'v': 1})
         self.assertEqual(cache.get(('here', ()), ttl=86400), {'v': 1})
 
-    def test_module_caches_use_the_negative_ttl(self):
+    def test_only_thetvdb_lookups_use_the_negative_ttl(self):
+        # TVDB_NEGATIVE_CACHE_TTL is for a show TheTVDB didn't have a
+        # moment ago. "fanart.tv has no artwork", "TMDB has no record"
+        # and an empty extra are answers that keep, and keep their own
+        # module's TTL: asking again every five minutes would spend
+        # fanart.tv's and metamirror's rate limits on nothing new.
         from tvdb_provider import enrich, fanart, tmdbmeta
-        for module in (tvdb, enrich, fanart, tmdbmeta):
-            self.assertEqual(module._cache.negative_ttl,
-                             tvdb.config.negative_cache_ttl, module)
+        self.assertEqual(tvdb._cache.negative_ttl,
+                         tvdb.config.negative_cache_ttl)
+        for module in (enrich, fanart, tmdbmeta):
+            self.assertIsNone(module._cache.negative_ttl, module)
 
     def test_counters_track_hits_and_misses(self):
         self.cache.put(('k', ()), 'v')

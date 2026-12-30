@@ -42,8 +42,7 @@ log = logging.getLogger(__name__)
 
 TTL = 24 * 3600
 _cache = Cache(max_entries=config.cache_max_entries,
-               store=cache_store.shared(config), namespace='enrich',
-               negative_ttl=config.negative_cache_ttl)
+               store=cache_store.shared(config), namespace='enrich')
 
 # Rating images Plex's apps draw; anything else Plex stores but never shows.
 RATING_PREFIXES = ('imdb://', 'themoviedb://', 'rottentomatoes://')

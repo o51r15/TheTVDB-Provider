@@ -45,8 +45,7 @@ TTL = 6 * 3600
 
 _session = requests.Session()
 _cache = Cache(max_entries=config.cache_max_entries,
-               store=cache_store.shared(config), namespace='tmdb',
-               negative_ttl=config.negative_cache_ttl)
+               store=cache_store.shared(config), namespace='tmdb')
 _warned = set()
 _local = threading.local()     # did this request's TMDB call fail?
 
