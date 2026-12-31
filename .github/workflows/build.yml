@@ -40,7 +40,9 @@ jobs:
 
       # :dev on every branch build; :latest, :MAJOR.MINOR and :MAJOR.MINOR.PATCH
       # on release tags. metadata-action strips the leading v, so a v1.0.0 tag
-      # publishes :1.0.0 and :v1.0.0 does not exist.
+      # publishes :1.0.0 and :v1.0.0 does not exist. The two match lines do the
+      # same for a tag that isn't strict semver (v1.4.9a), which the semver
+      # lines skip: without them such a release would only move :latest.
       - id: meta
         uses: docker/metadata-action@v6
         with:
@@ -49,6 +51,8 @@ jobs:
             type=raw,value=dev,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=match,pattern=v(.*),group=1
+            type=match,pattern=v(\d+\.\d+),group=1
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
       # QEMU lets the amd64 runner build the arm64 image too (Raspberry Pi,

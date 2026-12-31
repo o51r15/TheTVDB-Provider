@@ -93,6 +93,8 @@ The rest are on [Configuration](https://github.com/o51r15/TheTVDB-Provider/wiki/
 
 ## Upgrading to 1.4.9
 
+1.4.9a fixes a library that lost its episode names after being moved here from Plex's own agent: update and run Refresh Metadata on it.
+
 Nothing has to change in your settings. Run Refresh Metadata on a library to get ratings, taglines, theme songs and reviews, if you have `PLEX_TOKEN` or `TMDB_API_KEY` set. A timeout at TheTVDB now gets Plex a 503 where it used to get an empty or partial answer, so you may see more 503s in the log during an outage and fewer items left unmatched after one. If you keep a cache file, it's cut down to `TVDB_CACHE_FILE_MAX_MB` the first time: the cap now means the size of the file.
 
 Coming from before 1.4.5: seasons get their names and summaries from TheTVDB, and Plex only shows the names with Use season titles ticked in the library's Advanced settings.
