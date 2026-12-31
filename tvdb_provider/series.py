@@ -132,6 +132,14 @@ def from_plex_order(value):
     return None
 
 
+def is_tvdb_order(value):
+    """Whether a Plex episodeOrder value names one of TheTVDB's orders,
+    as this provider lists them (tvdbAiring, tvdbDvd, ...), and not
+    another agent's (tmdbAiring)."""
+    low = mapping.text_of(value).strip().lower()
+    return low.startswith('tvdb') or low in ('aired', 'official')
+
+
 def requested_order(source):
     """The order Plex asked for, under either spelling, or None.
 
@@ -1590,6 +1598,17 @@ def make_tv_provider(name, identifier, title, media='tv'):
                    playable_orders(series_id,
                                    tvdb.series_extended(series_id))]
         if slug not in offered:
+            if not is_tvdb_order(asked):
+                # Not an order of ours the show lacks: another agent's
+                # order altogether. A library moved over from Plex's own
+                # agent keeps tmdbAiring on every show, and has no
+                # setting to clear it. Serving no seasons for it left
+                # the whole library without episode names, so it gets
+                # aired order, the same as a show with no order chosen.
+                log.info('[%s] series %s: order %r is not one of '
+                         "TheTVDB's; serving aired order", name, series_id,
+                         asked)
+                return default, True, default
             log.info('[%s] series %s: order %r (%s) not offered; serving '
                      'no seasons', name, series_id, asked, slug)
             return None, False, None

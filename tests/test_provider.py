@@ -1562,6 +1562,21 @@ class EpisodeOrderTest(unittest.TestCase):
                         '&episodeOrder=tvdbAbsolute')[0]
         self.assertEqual(show['Children']['size'], 0)
 
+    def test_another_agents_order_gets_aired_order(self):
+        # A library moved over from Plex's own agent keeps asking for
+        # tmdbAiring on every show. That isn't an order TheTVDB lacks for
+        # this show, it isn't TheTVDB's at all, and answering it with no
+        # seasons left every episode in the library without a name.
+        for order in ('tmdbAiring', 'tmdbairing', 'imdbAiring'):
+            seasons = self.get('/library/metadata/show-78874/children?'
+                               'episodeOrder=%s' % order)
+            self.assertEqual(seasons[0]['ratingKey'],
+                             'season-78874-official-1', order)
+        show = self.get('/library/metadata/show-78874?includeChildren=1'
+                        '&episodeOrder=tmdbAiring')[0]
+        self.assertEqual(show['Children']['Metadata'][0]['ratingKey'],
+                         'season-78874-official-1')
+
     EP_PEOPLE = [
         {'peopleType': 'Writer', 'personName': 'Joss Whedon'},
         {'peopleType': 'Director', 'personName': 'Joss Whedon'},
