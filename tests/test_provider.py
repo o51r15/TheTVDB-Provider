@@ -337,6 +337,39 @@ class ImageTest(unittest.TestCase):
             importlib.reload(mapping)
         self.assertEqual(len(mapping.people_from({'characters': chars})), 5)
 
+    def test_cast_follows_thetvdbs_cast_order(self):
+        # The Great Escape: TheTVDB lists Steve McQueen first, the API's
+        # characters ended with him, and so did Plex's cast list.
+        record = {'characters': [
+            {'personName': 'James Garner', 'name': 'Hendley', 'peopleType': 'Actor', 'sort': 2},
+            {'personName': 'Til Kiwe', 'name': 'Frick', 'peopleType': 'Actor', 'sort': 0},
+            {'personName': 'John Sturges', 'peopleType': 'Director', 'sort': 9},
+            {'personName': 'Heinz Weiss', 'name': 'Kramer', 'peopleType': 'Actor'},
+            {'personName': 'Robert Graf', 'name': 'Werner', 'peopleType': 'Actor', 'sort': 13},
+            {'personName': 'James Clavell', 'peopleType': 'Writer'},
+            {'personName': 'Steve McQueen', 'name': 'Hilts', 'peopleType': 'Actor', 'sort': 1}]}
+        people = mapping.people_by_job(record)
+        self.assertEqual([(r['tag'], r['order']) for r in people['Role']],
+                         [('Steve McQueen', 1), ('James Garner', 2),
+                          ('Robert Graf', 3), ('Til Kiwe', 4),
+                          ('Heinz Weiss', 5)])
+        self.assertEqual([d['tag'] for d in people['Director']], ['John Sturges'])
+        self.assertEqual([w['tag'] for w in people['Writer']], ['James Clavell'])
+
+    def test_cast_cap_keeps_the_top_of_the_bill(self):
+        cast = [{'personName': 'P%d' % n, 'name': 'R%d' % n,
+                 'peopleType': 'Actor', 'sort': 50 - n} for n in range(50)]
+        roles = mapping.people_from({'characters': cast})
+        self.assertEqual(len(roles), 40)
+        self.assertEqual(roles[0]['tag'], 'P49')
+        self.assertEqual(roles[-1]['tag'], 'P10')
+
+    def test_cast_without_an_order_stays_as_the_api_lists_it(self):
+        cast = [{'personName': name, 'peopleType': 'Actor', 'sort': sort}
+                for name, sort in (('B', 0), ('A', None), ('C', '3'), ('D', True))]
+        self.assertEqual([r['tag'] for r in mapping.people_from({'characters': cast})],
+                         ['B', 'A', 'C', 'D'])
+
     def test_people_skips_unnamed(self):
         chars = [{'name': 'Role only'}, {'personName': 'Real Person'}]
         roles = mapping.people_from({'characters': chars})
