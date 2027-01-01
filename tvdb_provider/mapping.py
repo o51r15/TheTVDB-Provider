@@ -624,7 +624,15 @@ def people_by_job(record):
                 thumb = _image_url(char.get('personImgURL') or
                                    char.get('image'))
             else:
+                # The character's image. TheTVDB has one for few film
+                # roles (2 of The Great Escape's 26), and without it the
+                # field is empty, so Plex shows initials. With
+                # TVDB_CAST_IMAGE_FALLBACK the actor's own photo stands in
+                # for a missing character image; an existing one is never
+                # replaced. Off by default.
                 thumb = _image_url(char.get('image'))
+                if not thumb and config.cast_image_fallback:
+                    thumb = _image_url(char.get('personImgURL'))
         else:
             thumb = _image_url(char.get('personImgURL'))
         if thumb:

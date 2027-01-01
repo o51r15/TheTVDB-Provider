@@ -245,6 +245,14 @@ class Config(object):
     theme_base = _str('TVDB_THEME_BASE', 'https://tvthemes.plexapp.com')
     max_cast = _int('TVDB_MAX_CAST', 40)
     cast_image_type = _str('TVDB_CAST_IMAGE_TYPE', 'character')
+    # With TVDB_CAST_IMAGE_TYPE=character, an actor whose character has no
+    # image of its own gets no thumbnail (TheTVDB's site shows a green
+    # placeholder and "needs role-specific image" there). Set true to use
+    # the actor's own photo in that case; characters that do have an
+    # image keep it. Off by default, which is the behaviour up to 1.4.9a.
+    # No effect with TVDB_CAST_IMAGE_TYPE=person, which already falls back
+    # the other way round.
+    cast_image_fallback = _bool('TVDB_CAST_IMAGE_FALLBACK', False)
     collections_from_networks = _bool('TVDB_COLLECTIONS_FROM_NETWORKS', False)
     collections_from_genres = _bool('TVDB_COLLECTIONS_FROM_GENRES', False)
     artwork_language_filter = _bool('TVDB_ARTWORK_LANGUAGE_FILTER', True)

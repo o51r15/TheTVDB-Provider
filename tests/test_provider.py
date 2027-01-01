@@ -543,6 +543,39 @@ class ImageTest(unittest.TestCase):
             self.assertEqual(roles[n]['role'], 'R%d' % n)
             self.assertEqual(roles[n]['thumb'], "http://x/characterImage.jpg")
 
+    def _cast_thumbs(self, fallback):
+        # The Great Escape: TheTVDB has a character image for Donald
+        # Pleasence's role and none for Steve McQueen's.
+        cast = [{'personName': 'Steve McQueen', 'name': 'Hilts',
+                 'peopleType': 'Actor', 'image': '',
+                 'personImgURL': 'http://x/mcqueen.jpg'},
+                {'personName': 'Donald Pleasence', 'name': 'Blythe',
+                 'peopleType': 'Actor', 'image': 'http://x/blythe.jpg',
+                 'personImgURL': 'http://x/pleasence.jpg'},
+                {'personName': 'Til Kiwe', 'name': 'Frick',
+                 'peopleType': 'Actor', 'image': None, 'personImgURL': None}]
+        if fallback is not None:
+            os.environ['TVDB_CAST_IMAGE_FALLBACK'] = fallback
+        try:
+            importlib.reload(config_mod)
+            importlib.reload(mapping)
+            roles = mapping.people_from({'characters': cast})
+        finally:
+            os.environ.pop('TVDB_CAST_IMAGE_FALLBACK', None)
+            importlib.reload(config_mod)
+            importlib.reload(mapping)
+        return [r.get('thumb') for r in roles]
+
+    def test_missing_character_image_stays_empty_by_default(self):
+        self.assertEqual(self._cast_thumbs(None),
+                         [None, 'http://x/blythe.jpg', None])
+        self.assertEqual(self._cast_thumbs('false'),
+                         [None, 'http://x/blythe.jpg', None])
+
+    def test_person_photo_stands_in_for_a_missing_character_image(self):
+        self.assertEqual(self._cast_thumbs('true'),
+                         ['http://x/mcqueen.jpg', 'http://x/blythe.jpg', None])
+
     def test_return_person_image(self):
         cast = [{'personName': 'P%d' % n,
                  'name': 'R%d' % n,
