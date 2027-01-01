@@ -525,6 +525,47 @@ def person_name(value):
     return name
 
 
+# Where an actor without a usable "sort" number goes: behind everyone who
+# has one. Far above any real cast size, so it never collides.
+UNBILLED = 10 ** 6
+
+
+def _billing_order(char):
+    """Sort key that puts a record's cast in TheTVDB's own cast order.
+
+    TheTVDB's editors arrange the cast by hand ("Edit Cast Order" on a
+    title's Cast & Crew page) and the API passes that position on as the
+    character's "sort" number, 1 for top billing. The "characters" list
+    itself arrives in no such order: for The Great Escape (movie 2411) the
+    site lists Steve McQueen first, while the API's list ended with him.
+
+    The order matters beyond looks. Plex shows the cast in the order it is
+    given, fills its actor filter from the top of that list, and
+    TVDB_MAX_CAST cuts it off at the end. So with the API's order a lead actor
+    could be shown last, be missing from the filter, or be cut altogether.
+
+    How the key works:
+      * An actor or guest star sorts by "sort", lowest first.
+      * A number that is missing, zero, negative or not a number counts as
+        "not arranged": those follow the arranged ones (UNBILLED).
+      * Crew (directors, writers, producers) and anything that is not a
+        character get the same key, (0, 0). They have no cast order, and
+        their arrays are separate from Role, so where they fall among the
+        actors makes no difference.
+
+    sorted() is stable, so entries with equal keys keep the API's order.
+    A record whose cast was never arranged therefore comes out exactly as
+    it did before.
+    """
+    if not isinstance(char, dict) or \
+            JOB_ARRAYS.get(char.get('peopleType') or 'Actor') != 'Role':
+        return (0, 0)
+    number = char.get('sort')
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        number = UNBILLED
+    return (1, number)
+
+
 def people_by_job(record):
     """Plex Role, Director, Writer and Producer arrays from a record's
     characters (a show's or an episode's extended record).
@@ -535,6 +576,9 @@ def people_by_job(record):
     with their character name and photo; crew go under their own heading.
     TVDB_MAX_CAST caps the cast only, TVDB_INCLUDE_CAST and
     TVDB_INCLUDE_CREW switch each side off.
+
+    The cast comes out in TheTVDB's cast order (see _billing_order), not
+    in the order the API happens to list the characters.
     """
     out = {}
     chars = record.get('characters') if hasattr(record, 'get') else None
@@ -542,7 +586,10 @@ def people_by_job(record):
         return out
     use_person_photo = config.cast_image_type.strip().lower() == 'person'
     seen = {}
-    for char in chars:
+    # Billing order first, so that TVDB_MAX_CAST cuts the list at its end
+    # rather than dropping the lead, and "order" below counts from the top
+    # of the bill. See _billing_order.
+    for char in sorted(chars, key=_billing_order):
         if not isinstance(char, dict):
             continue
         name = person_name(char.get('personName'))
@@ -577,7 +624,15 @@ def people_by_job(record):
                 thumb = _image_url(char.get('personImgURL') or
                                    char.get('image'))
             else:
+                # The character's image. TheTVDB has one for few film
+                # roles (2 of The Great Escape's 26), and without it the
+                # field is empty, so Plex shows initials. With
+                # TVDB_CAST_IMAGE_FALLBACK the actor's own photo stands in
+                # for a missing character image; an existing one is never
+                # replaced. Off by default.
                 thumb = _image_url(char.get('image'))
+                if not thumb and config.cast_image_fallback:
+                    thumb = _image_url(char.get('personImgURL'))
         else:
             thumb = _image_url(char.get('personImgURL'))
         if thumb:
