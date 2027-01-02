@@ -1189,10 +1189,16 @@ def umlaut_spellings(query, limit=4):
                         else umlaut))
 
     def spelled(places):
-        text = query
-        for at, letter in sorted(places, reverse=True):
-            text = text[:at] + letter + text[at + 2:]
-        return text
+        # Built in one pass. Cutting the title open again for every pair
+        # copied all of it each time, which took time in the square of
+        # the number of pairs (9 seconds for 80,000 of them).
+        parts, last = [], 0
+        for at, letter in sorted(places):
+            parts.append(query[last:at])
+            parts.append(letter)
+            last = at + 2
+        parts.append(query[last:])
+        return ''.join(parts)
 
     out = []
     for places in [umlauts, umlauts + eszetts] + [

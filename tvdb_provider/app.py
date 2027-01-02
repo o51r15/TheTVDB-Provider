@@ -51,12 +51,51 @@ def identifier_problems():
     return out
 
 
+# The largest request body read, in bytes. A larger one is answered 413.
+MAX_BODY = 1024 * 1024
+
+_KEY_IN_URL_RE = re.compile(r'((?:api_key|apikey|token)=)[^&\s"\']+',
+                            re.IGNORECASE)
+
+
+class _NoKeysInUrls(logging.Filter):
+    """Takes a key out of an address before it is logged.
+
+    At TVDB_LOG_LEVEL=DEBUG the HTTP library logs every request it makes
+    with its full address, and TMDB's v3 key travels in the address
+    ("GET /3/movie/603?api_key=..."). Debug logs get pasted into issues,
+    and the Windows build writes them to a file."""
+
+    def filter(self, record):
+        try:
+            text = record.getMessage()
+        except Exception:
+            return True
+        clean = _KEY_IN_URL_RE.sub(r'\1***', text)
+        if clean != text:
+            record.msg, record.args = clean, None
+        return True
+
+
+def keep_keys_out_of_logs():
+    """Put the filter on the HTTP library's loggers, once."""
+    for name in ('urllib3.connectionpool', 'urllib3', 'requests'):
+        logger = logging.getLogger(name)
+        if not any(isinstance(f, _NoKeysInUrls) for f in logger.filters):
+            logger.addFilter(_NoKeysInUrls())
+
+
 def create_app():
     logging.basicConfig(
         level=getattr(logging, config.log_level.upper(), logging.INFO),
         format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 
+    keep_keys_out_of_logs()
+
     app = Flask(__name__)
+    # What Plex posts is a few hundred bytes. Without a cap a client could
+    # post a body as large as the memory, and the whole of it is read.
+    app.config['MAX_CONTENT_LENGTH'] = MAX_BODY
     app.register_blueprint(
         series.make_tv_provider('tvdb', config.identifier, config.title),
         url_prefix=PATH)

@@ -8,6 +8,7 @@ this provider or in the ThePornDB one it is modelled on. Run directly:
 import importlib
 import io
 import json
+import logging
 import os
 import sys
 import time
@@ -6285,6 +6286,96 @@ class MetamirrorRouteTest(unittest.TestCase):
         self.assertIn('tmdb', r['fallback'])
         self.assertGreaterEqual(r['metamirror']['cached'], 1)
         self.assertNotIn(self.KEY, json.dumps(r))
+
+
+class HostileRequestTest(unittest.TestCase):
+    """GitHub's AI scan, 2027-01-01 (alerts 29 to 35): things a client
+    that can reach the port could send to tie up the worker or fill its
+    memory, and TMDB's key reaching a DEBUG log. The times and sizes in
+    the comments were measured on the code before the fix."""
+
+    def fast(self, fn, *args):
+        start = time.time()
+        out = fn(*args)
+        self.assertLess(time.time() - start, 1.0)
+        return out
+
+    def test_a_title_full_of_umlaut_pairs_is_quick(self):
+        # 80,000 pairs took 9 seconds.
+        from tvdb_provider import series
+        out = self.fast(series.umlaut_spellings, 'Maenner ' * 80000)
+        self.assertEqual(out[0][:14], 'Männer Männer ')
+        self.assertEqual(series.umlaut_spellings('Duell der Maenner'),
+                         ['Düll der Männer', 'Düll der Maenner',
+                          'Duell der Männer'])
+        self.assertEqual(series.umlaut_spellings('GROESSE'),
+                         ['GRÖSSE', 'GRÖßE'])
+
+    def test_guids_are_read_once_each_and_ten_at_most(self):
+        # 20,000 took 1.5 seconds, and each IMDb or TMDB one is a lookup.
+        many = ['imdb://tt%07d' % n for n in range(20000)]
+        out = self.fast(mapping.hint_guids, {'guids': many})
+        self.assertEqual(out, many[:mapping.MAX_GUIDS])
+        self.assertEqual(mapping.MAX_GUIDS, 10)
+        self.assertEqual(mapping.hint_guids(
+            {'guid': 'tvdb://1', 'guids': [' tvdb://1 ', {'id': 'imdb://tt2'}],
+             'Guid': [{'id': 'imdb://tt2'}, {'id': 'tmdb://3'}, None, '']}),
+            ['tvdb://1', 'imdb://tt2', 'tmdb://3'])
+
+    def test_a_language_header_has_four_parts_at_most(self):
+        # 8,000 parts took 65 MB, growing with the square.
+        from tvdb_provider import locale
+        self.assertEqual(locale._prefixes('zh-Hant-HK'),
+                         ['zh-hant-hk', 'zh-hant', 'zh'])
+        self.assertEqual(locale._prefixes('de_DE'), ['de-de', 'de'])
+        self.assertEqual(locale._prefixes(None), [])
+        out = self.fast(locale._prefixes, 'x-' * 50000)
+        self.assertEqual(out, ['x-x-x-x', 'x-x-x', 'x-x', 'x'])
+
+    def test_a_review_of_opening_brackets_is_quick(self):
+        # A million "[" before one "]" took 4.4 seconds.
+        from tvdb_provider import enrich
+        text = '[' * 1000000 + ']x'
+        self.assertEqual(self.fast(enrich._unlink, text), text)
+        self.assertEqual(enrich._unlink('[[a](b) [c] [d](e)'), '[a [c] d')
+        self.assertEqual(enrich._unlink('[x] [y]() [z](u'), '[x] [y]() [z](u')
+
+    def test_a_body_over_the_cap_is_refused(self):
+        from tvdb_provider import app as app_mod
+        client = app_mod.create_app().test_client()
+        resp = client.post('/tvdb/library/metadata/matches',
+                           data=b'{"title": "' + b'a' * app_mod.MAX_BODY +
+                           b'"}', content_type='application/json')
+        self.assertEqual(resp.status_code, 413)
+
+    def test_tmdbs_key_is_not_in_a_debug_log(self):
+        from tvdb_provider import app as app_mod
+        app_mod.create_app()
+        app_mod.create_app()
+        logger = logging.getLogger('urllib3.connectionpool')
+        self.assertEqual(len([f for f in logger.filters
+                              if isinstance(f, app_mod._NoKeysInUrls)]), 1)
+        out = io.StringIO()
+        handler = logging.StreamHandler(out)
+        level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            # The line urllib3 writes for every request, as it writes it.
+            logger.debug('%s://%s:%s "%s %s %s" %s %s', 'https',
+                         'api.themoviedb.org', 443, 'GET',
+                         '/3/movie/603?language=en-US&api_key=s3cr3tkey',
+                         'HTTP/1.1', 200, None)
+            logger.debug('Starting new HTTPS connection (%d): %s:%s', 1,
+                         'api4.thetvdb.com', 443)
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(level)
+        text = out.getvalue()
+        self.assertNotIn('s3cr3tkey', text)
+        self.assertIn('/3/movie/603?language=en-US&api_key=*** HTTP/1.1', text)
+        self.assertIn('Starting new HTTPS connection (1): api4.thetvdb.com:443',
+                      text)
 
 
 if __name__ == '__main__':

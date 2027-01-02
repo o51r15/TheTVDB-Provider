@@ -157,22 +157,33 @@ def parse_guid(value, identifier):
     return None
 
 
+# The most GUIDs read from one match request. Plex has only been seen
+# sending one, and an item has three or four ids at most (TheTVDB, IMDb,
+# TMDB, our own). Each IMDb or TMDB one can cost a TheTVDB lookup, so a
+# request listing thousands would spend the account's calls on nothing.
+MAX_GUIDS = 10
+
+
 def hint_guids(hints):
-    """Every GUID string in a match request, in the order sent.
+    """The GUID strings in a match request, in the order sent, each
+    once, and MAX_GUIDS of them at most.
 
     Plex has only been seen sending a single guid string. The list forms
     (guids, Guid, and {"id": ...} entries) are read in case that changes.
     """
     if not hasattr(hints, 'get'):
         return []
-    out = []
+    out, seen = [], set()
     for key in ('guid', 'guids', 'Guid'):
         raw = hints.get(key)
         items = raw if isinstance(raw, (list, tuple)) else [raw]
         for item in items:
             value = text_of(item.get('id') if hasattr(item, 'get') else item)
             value = value.strip()
-            if value and value not in out:
+            if value and value not in seen:
+                if len(out) >= MAX_GUIDS:
+                    return out
+                seen.add(value)
                 out.append(value)
     return out
 

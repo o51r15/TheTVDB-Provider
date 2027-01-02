@@ -222,12 +222,16 @@ def _unlink(text):
     """Markdown links [words](address) as their words. A scan rather
     than a regex, which took time in the square of the length on text like
     "[a](" over and over."""
-    out, at = [], 0
+    out, at, close = [], 0, -1
     while True:
         start = text.find('[', at)
         if start < 0:
             break
-        close = text.find(']', start + 1)
+        # The first "]" after this "[" is the one already found for an
+        # earlier "[" if that lies ahead still. Looking again each time
+        # read the same stretch once per "[" in a long run of them.
+        if close <= start:
+            close = text.find(']', start + 1)
         if close < 0:
             break
         if close == start + 1 or text[close + 1:close + 2] != '(':

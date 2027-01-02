@@ -169,7 +169,10 @@ COUNTRY_ALPHA2 = {code: tag for tag, code in COUNTRIES.items() if tag != 'uk'}
 def _prefixes(raw):
     """zh-Hant-HK -> zh-hant-hk, zh-hant, zh."""
     tag = (raw or '').strip().lower().replace('_', '-')
-    parts = [p for p in tag.split('-') if p]
+    # Four parts is more than any tag Plex sends (language, script,
+    # region). The header is the client's to write, and every part used to
+    # get a prefix of its own: 8,000 parts took 65 MB.
+    parts = [p for p in tag.split('-', 8) if p][:4]
     return ['-'.join(parts[:n]) for n in range(len(parts), 0, -1)]
 
 
